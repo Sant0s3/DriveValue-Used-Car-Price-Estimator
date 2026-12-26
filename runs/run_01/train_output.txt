@@ -1,0 +1,204 @@
+=== 1. Data audit ===
+Rows: 8128 | columns: 13
+                 dtype  missing
+name            object        0
+year             int64        0
+selling_price    int64        0
+km_driven        int64        0
+fuel            object        0
+seller_type     object        0
+transmission    object        0
+owner           object        0
+mileage         object      221
+engine          object      221
+max_power       object      215
+torque          object      222
+seats          float64      221
+Duplicate rows (all 13 columns equal): 1202
+Impossible values set to missing:
+  mileage = 0: 17
+  max_power = 0 or no number: 7
+  km_driven under 1,000 on a car 2+ years old: 1
+  km_driven above 1,000,000: 2 [1500000, 2360457]
+  year after the reference year: 0
+  selling_price <= 0: 0
+Mileage units: {'kmpl': 7819, 'km/kg': 88}
+Removed columns:
+  name: full model name (2,058 different values); only its first word is kept as brand
+  torque: free text that mixes Nm and kgm and rpm ranges, it cannot be turned into one number reliably
+Same listing repeated with only the name text changed: 19
+Rows after removing duplicates: 6907
+Features: ['car_age', 'km_driven', 'mileage', 'engine_cc', 'max_power_bhp', 'seats', 'brand', 'fuel', 'seller_type', 'transmission', 'owner']
+Missing values after the fixed rules: {'km_driven': 3, 'mileage': 223, 'engine_cc': 208, 'max_power_bhp': 209, 'seats': 208}
+
+=== 2. Split ===
+Train rows: 5525 | test rows: 1382
+Duplicates inside train: 0 | inside test: 0 | test rows also in train: 0
+
+=== 3. Leakage-safe preprocessing ===
+Transformed train shape: (5525, 34)
+Brand columns: ['Ambassador', 'Ashok', 'Audi', 'BMW', 'Chevrolet', 'Daewoo', 'Datsun', 'Fiat', 'Force', 'Ford', 'Honda', 'Hyundai', 'Isuzu', 'Jaguar', 'Jeep', 'Kia', 'Land', 'MG', 'Mahindra', 'Maruti', 'Mercedes-Benz', 'Mitsubishi', 'Nissan', 'Opel', 'Renault', 'Skoda', 'Tata', 'Toyota', 'Volkswagen', 'Volvo']
+Infrequent brands (one shared column): ['Ambassador', 'Ashok', 'Daewoo', 'Force', 'Isuzu', 'Jaguar', 'Jeep', 'Kia', 'Land', 'MG', 'Mitsubishi', 'Opel', 'Volvo']
+Scaler mean_ [car_age]: 6.587511
+X_train mean [car_age]: 6.587511
+Full data mean [car_age]: 6.583321
+
+=== 4. Candidate models (5-fold CV on the training set, INR) ===
+Baseline (median)                    MAE   281,463 +/-  13,053 | RMSE   541,157 +/-  68,148 | train MAE   281,463
+Linear regression                    MAE   147,914 +/-   5,511 | RMSE   288,949 +/-  42,828 | train MAE   145,479
+Ridge (alpha 1.0)                    MAE   148,291 +/-   5,369 | RMSE   288,609 +/-  43,191 | train MAE   145,914
+Ridge + poly degree 2 (alpha 1.0)    MAE   113,851 +/-   4,388 | RMSE   214,466 +/-  26,842 | train MAE   110,670
+Best candidate by CV MAE: Ridge + poly degree 2 (alpha 1.0)
+
+=== 5. Tuning ===
+Grid: {'model__alpha': [0.1, 1.0, 10.0, 100.0, 1000.0], 'prep__num__poly__degree': [1, 2, 3, 4]}
+Fits: 100 + 1 refit
+ param_model__alpha  param_prep__num__poly__degree      MAE  MAE_std  train_MAE
+               10.0                              4  98610.0   4343.0    94142.0
+               10.0                              3  99310.0   4089.0    96179.0
+                1.0                              3 100105.0   4626.0    95098.0
+                1.0                              4 100554.0  10020.0    91272.0
+                0.1                              3 103581.0   9512.0    94799.0
+Best params: {'model__alpha': 10.0, 'prep__num__poly__degree': 4} | CV MAE 98,610 +/- 4,343
+  model__alpha = 10.0 is inside [0.1, 1.0, 10.0, 100.0, 1000.0]
+  prep__num__poly__degree = 4 is on the EDGE of [1, 2, 3, 4]
+One-standard-error rule: settings with CV MAE <= 102,953 -> lowest degree, then the largest alpha
+Chosen: degree 3, alpha 10.0 | CV MAE 99,310 +/- 4,089
+  chosen model__alpha = 10.0 is inside [0.1, 1.0, 10.0, 100.0, 1000.0]
+  chosen prep__num__poly__degree = 3 is inside [1, 2, 3, 4]
+
+=== 6. Feature selection (SelectKBest, f_regression) ===
+Features after preprocessing: 111 | fits: 25
+  k =  10: MAE   193,084 +/-  12,054
+  k =  25: MAE   155,823 +/-   9,656
+  k =  50: MAE   127,656 +/-   4,924
+  k =  75: MAE   105,325 +/-   3,635
+  k = all: MAE    99,310 +/-   4,089
+Best k: all
+
+=== 7. Error analysis of the tuned model (out-of-fold, training rows) ===
+Saved runs/run_01/residuals_tuned.png
+OOF MAE (NumPy): 99,310.12 | (scikit-learn): 99,310.12
+Negative predictions: 32
+                n     MAE  pct_error    bias
+price_band                                  
+under 200k    950   52585       48.6  -18852
+200k-400k    1700   63807       22.7  -20726
+400k-700k    1751   84809       16.1   -5805
+700k-1.5M     921  143920       15.8   27457
+1.5M and up   203  537981       20.5  184565
+               n     MAE  pct_error  bias
+age_group                                
+0-3 years   1453  141947       16.5  -694
+4-7 years   2005   99583       18.4  2385
+8-11 years  1427   70234       25.9 -4622
+12+ years    640   66486       53.0  3544
+
+=== 8. Hypothesis: model the log of the price ===
+Tuned model      MAE    99,310 +/-   4,089 | RMSE   190,406 +/-  24,529 | folds [ 95829 102582  93775 104793  99571]
+log(price) model MAE    89,974 +/-   5,556 | RMSE   199,345 +/-  64,510 | folds [87281 98382 81947 93288 88972]
+Gain: 9,336 INR | ACCEPTED (the gain must be larger than the fold spread)
+                n     MAE  pct_error  MAE_log  pct_error_log
+price_band                                                  
+under 200k    950   52585       48.6    34183           30.4
+200k-400k    1700   63807       22.7    53247           18.7
+400k-700k    1751   84809       16.1    79904           15.2
+700k-1.5M     921  143920       15.8   133921           14.7
+1.5M and up   203  537981       20.5   546107           20.7
+               n     MAE  pct_error  MAE_log  pct_error_log
+age_group                                                  
+0-3 years   1453  141947       16.5   134196           15.6
+4-7 years   2005   99583       18.4    92590           16.3
+8-11 years  1427   70234       25.9    61773           20.9
+12+ years    640   66486       53.0    44261           31.0
+                  n     MAE  pct_error  MAE_log  pct_error_log
+brand_group                                                   
+BMW              39  539097       22.3   439137           19.8
+Chevrolet       181   78705       31.0    61801           22.8
+Datsun           47   58435       20.8    50950           17.4
+Fiat             34   71769       27.2    57533           21.4
+Ford            289   95979       24.1    89971           19.5
+Honda           279  116195       24.8    99222           19.3
+Hyundai         997   71780       19.0    65483           16.6
+Mahindra        579  109679       21.1   103969           20.0
+Maruti         1726   59998       22.9    53469           17.0
+Mercedes-Benz    34  381530       17.4   456798           19.6
+Nissan           59   82714       20.9    65533           16.1
+Other brands     93  547943       32.6   547668           24.6
+Renault         171   67201       16.1    66581           15.5
+Skoda            65  158796       29.3   129029           23.3
+Tata            508   93002       35.3    73616           26.0
+Toyota          289  188779       27.8   170463           19.6
+Volkswagen      135  126093       23.7   120176           22.6
+
+=== 9. Error analysis of the final model (out-of-fold, training rows) ===
+Saved runs/run_01/residuals_final.png
+OOF MAE (NumPy): 89,974.03 | (scikit-learn): 89,974.03 | match: True
+OOF RMSE: 209,524 | MAPE: 19.0%
+Negative predictions: 0
+                n     MAE  pct_error    bias
+price_band                                  
+under 200k    950   34183       30.4  -20179
+200k-400k    1700   53247       18.7  -11445
+400k-700k    1751   79904       15.2    8275
+700k-1.5M     921  133921       14.7   61155
+1.5M and up   203  546107       20.7  252039
+               n     MAE  pct_error   bias
+age_group                                 
+0-3 years   1453  134196       15.6  21266
+4-7 years   2005   92590       16.3  16286
+8-11 years  1427   61773       20.9   8763
+12+ years    640   44261       31.0  11392
+                  n     MAE  pct_error    bias
+brand_group                                   
+BMW              39  439137       19.8  196523
+Chevrolet       181   61801       22.8    6790
+Datsun           47   50950       17.4   -7292
+Fiat             34   57533       21.4   -4752
+Ford            289   89971       19.5   16425
+Honda           279   99222       19.3    -840
+Hyundai         997   65483       16.6    7181
+Mahindra        579  103969       20.0    4135
+Maruti         1726   53469       17.0    8319
+Mercedes-Benz    34  456798       19.6  167328
+Nissan           59   65533       16.1    6621
+Other brands     93  547668       24.6  229605
+Renault         171   66581       15.5    3998
+Skoda            65  129029       23.3   29429
+Tata            508   73616       26.0   20372
+Toyota          289  170463       19.6   24415
+Volkswagen      135  120176       22.6   -6663
+10 largest absolute errors:
+                                            name  car_age  km_driven    fuel transmission           owner  max_power_bhp      actual  predicted   residual  abs_error  pct_error
+170                Volvo XC90 T8 Excellence BSIV        3    30000.0  Petrol    Automatic     First Owner          400.0  10000000.0   961781.4  9038218.6  9038218.6       90.4
+4952                      Audi A6 35 TFSI Matrix        1    23600.0  Petrol    Automatic  Test Drive Car          187.7   6523000.0  3381668.3  3141331.7  3141331.7       48.2
+4951                      Audi A6 35 TFSI Matrix        1    11500.0  Petrol    Automatic  Test Drive Car          187.7   5923000.0  3106788.9  2816211.1  2816211.1       47.5
+4950                      Audi A6 35 TFSI Matrix        1     7800.0  Petrol    Automatic  Test Drive Car          187.7   6223000.0  3608975.2  2614024.8  2614024.8       42.0
+135            Land Rover Discovery Sport TD4 SE        1    21000.0  Diesel    Automatic     First Owner          148.3   4500000.0  2155935.2  2344064.8  2344064.8       52.1
+6217              Toyota Land Cruiser Prado VX L        6    60000.0  Diesel    Automatic     First Owner          170.3   3500000.0  1598052.4  1901947.6  1901947.6       54.3
+3456                     Volkswagen Multivan TDI        9    50000.0  Diesel       Manual    Second Owner            NaN   2150000.0   295369.0  1854631.0  1854631.0       86.3
+4787                            Jaguar XF Diesel        5    13500.0  Diesel    Automatic     First Owner          270.9   2500000.0  4046158.1 -1546158.1  1546158.1       61.8
+148              Mercedes-Benz S-Class S 350 CDI        3    47000.0  Diesel    Automatic     First Owner          282.0   5850000.0  7321864.4 -1471864.4  1471864.4       25.2
+5256  Mercedes-Benz E-Class Exclusive E 200 BSIV        1    17000.0  Petrol    Automatic     First Owner          194.4   5200000.0  3752934.7  1447065.3  1447065.3       27.8
+Saved runs/run_01/oof_errors.csv | rows: 5525
+
+=== 10. Learning curve (final model family) ===
+ train_size  train_MAE  val_MAE  val_std
+        442      97601   121839    30984
+       1105      88242    96728     6084
+       2210      89061    93500     5503
+       3315      88303    91516     5558
+       4420      86377    89974     5556
+Saved runs/run_01/learning_curve.png
+
+=== 11. Final test (used once) ===
+                        MAE      RMSE  MAPE      R2
+Baseline (median)  264579.0  482359.0  79.0 -0.0516
+Final model         84127.0  157345.0  18.6  0.8881
+Negative predictions on the test set (final model): 0
+Test MAE is 68.2% lower than the baseline
+
+=== 12. Saved run ===
+Saved model and metrics to runs/run_01
+Reloaded model gives identical predictions: True
+Hand-made record (engine_cc missing, brand Tesla never seen): 370,000 INR

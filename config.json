@@ -1,0 +1,42 @@
+{
+  "seed": 42,
+  "data_path": "data/Car details v3.csv",
+  "reference_year": 2020,
+  "max_km_driven": 1000000,
+  "test_size": 0.2,
+  "n_splits": 5,
+  "run_name": "run_01",
+  "min_category_count": 20,
+  "min_segment_n": 30,
+  "candidate_alpha": 1.0,
+  "candidate_degree": 2,
+  "param_grid": {
+    "model__alpha": [
+      0.1,
+      1.0,
+      10.0,
+      100.0,
+      1000.0
+    ],
+    "prep__num__poly__degree": [
+      1,
+      2,
+      3,
+      4
+    ]
+  },
+  "select_k": [
+    10,
+    25,
+    50,
+    75,
+    "all"
+  ],
+  "learning_curve_sizes": [
+    0.1,
+    0.25,
+    0.5,
+    0.75,
+    1.0
+  ]
+}
