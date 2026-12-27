@@ -1,558 +1,212 @@
-::: {align="center"}
-# DriveValue
-
-### Used-Car Price Estimator
-
-**A leakage-safe, reproducible machine-learning pipeline for estimating
-used-car listing prices.**
-
-[![Python](https://img.shields.io/badge/Python-3.x-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Scikit-learn](https://img.shields.io/badge/Scikit--learn-Pipeline-F7931E?logo=scikitlearn&logoColor=white)](https://scikit-learn.org/)
-[![Task](https://img.shields.io/badge/Task-Regression-6C5CE7)](#modeling-approach)
-[![Status](https://img.shields.io/badge/Project-Completed-2E8B57)](#final-test-results)
-
-**Course 3 · Independent Project 5**
-
-**Author: Abdelrahman Mohamed**
-:::
-
-------------------------------------------------------------------------
-
-## Project Overview
-
-DriveValue estimates the listed price of a used car using information
-available to a buyer before making an offer. The project compares the
-model against a simple median baseline and evaluates performance using
-cross-validation, a held-out test set, and segment-level error analysis.
-
-The primary success metric is **Mean Absolute Error (MAE) in Indian
-rupees (INR)**: it expresses the typical prediction error in the same
-currency as the price. RMSE and percentage error are reported alongside
-it.
-
-> **Manager's report:** The full segment-level error analysis is
-> available in [`error_analysis_report.md`](error_analysis_report.md).
-
-## Results at a Glance
-
-  Final test metric     Median baseline   DriveValue model
-  ------------------- ----------------- ------------------
-  **MAE**                   264,579 INR     **84,127 INR**
-  **RMSE**                  482,359 INR    **157,345 INR**
-  **MAPE**                        79.0%          **18.6%**
-  **R²**                        -0.0516         **0.8881**
-
-::: {align="center"}
-### 68.2% lower test MAE than the median baseline
-
-**Cross-validated MAE: 89,974 ± 5,556 INR**\
-**Test MAE: 84,127 INR**
-:::
-
-The test set contains 1,382 listings. The final model's test MAE is
-68.2% lower than the baseline's. Cross-validation is treated as the main
-performance estimate because the test set was inspected during
-development; see [Test-set development
-note](#test-set-development-note).
+# DriveValue — Used-Car Listing Price Estimator
 
-------------------------------------------------------------------------
-
-## Table of Contents
+**Author:** Abdelrahman Mohamed  
+**Track:** Course 3 · Independent Project 5 (Core Machine Learning)
 
--   [Project Overview](#project-overview)
--   [Results at a Glance](#results-at-a-glance)
--   [Dataset](#dataset)
--   [Problem Framing and Features](#problem-framing-and-features)
--   [Data Audit and Cleaning](#data-audit-and-cleaning)
--   [Modeling Approach](#modeling-approach)
--   [Model Comparison](#model-comparison)
--   [Hyperparameter Tuning](#hyperparameter-tuning)
--   [Feature Selection Experiment](#feature-selection-experiment)
--   [Log-Price Hypothesis](#log-price-hypothesis)
--   [Final Test Results](#final-test-results)
--   [Reproducibility](#reproducibility)
--   [Project Structure](#project-structure)
--   [AI Use](#ai-use)
-
-## Dataset
-
--   **Source:** [Vehicle dataset by Nehal Birla on
-    Kaggle](https://www.kaggle.com/datasets/nehalbirla/vehicle-dataset-from-cardekho),
-    using `Car details v3.csv`.
--   **Domain:** Used-car listings from CarDekho, India.
--   **Original size:** 8,128 rows and 13 columns.
--   **Licence:** The Kaggle dataset lists the database licence as Open
-    Database License (ODbL) and the contents licence as Database
-    Contents License (DbCL). Both allow sharing with attribution; the
-    raw file is included unchanged in `data/`.
--   **Privacy:** The file contains no personal data about sellers or
-    buyers.
-
-AMIT did not provide a used-car dataset in the project activity, so this
-public dataset was selected. It meets the project brief's requirements:
-at least 3,000 rows, a numeric price target, and at least three numeric
-and three categorical features.
+DriveValue is a reproducible, leakage-safe regression workflow built for dealership buyers to benchmark used-car asking prices before submitting an offer. It pairs deterministic pre-split data auditing with a scikit-learn `ColumnTransformer` + `Pipeline`, cross-validated model selection, segment-level out-of-fold error analysis, and a standalone reload-verification script.
 
-## Problem Framing and Features
+> **Segment-level error report:** Full out-of-fold error diagnostics, segment breakdowns, and buyer guardrails are documented in [`error_analysis_report.md`](error_analysis_report.md).
 
-  --------------------------------------------------------------------------
-  Item                                Definition
-  ----------------------------------- --------------------------------------
-  **Target**                          `selling_price` --- listed price in
-                                      Indian rupees (INR)
+---
 
-  **Unit of analysis**                One used-car listing (one car)
+## Key Outcomes (Held-Out Test Set, n = 1,382)
 
-  **Primary metric**                  MAE in INR
+| Evaluation Metric | Median Baseline | Final DriveValue Pipeline | Relative Change |
+| --- | ---: | ---: | ---: |
+| **MAE** | 264,579 INR | **84,127 INR** | **-68.2%** |
+| **RMSE** | 482,359 INR | **157,345 INR** | -67.4% |
+| **MAPE** | 79.0% | **18.6%** | -60.4 pp |
+| **R²** | -0.0516 | **0.8881** | +0.9397 |
 
-  **Baseline**                        `DummyRegressor(strategy="median")`,
-                                      predicting the training-set median
-                                      price for every listing
-  --------------------------------------------------------------------------
+* **Headline CV MAE (5-fold, n = 5,525):** **89,974 ± 5,556 INR**
+* **Headline Test MAE (n = 1,382):** **84,127 INR** (zero negative predictions)
+* **Governing benchmark:** Cross-validated MAE is treated as the primary performance estimate because test-set output was observed once during early audit debugging (detailed under [Audit & Split Evolution](#audit--split-evolution)).
 
-### Model features
+---
 
-Every selected feature is available before a buyer makes an offer.
+## Contents
 
-  -----------------------------------------------------------------------
-  Feature                 Source / transformation Why it is available
-  ----------------------- ----------------------- -----------------------
-  `car_age`               `2020 - year`           Registration year is on
-                                                  the car's papers; 2020
-                                                  is the latest year in
-                                                  the file
+1. [Dataset & Licensing](#dataset--licensing)
+2. [Problem Framing & Feature Justification](#problem-framing--feature-justification)
+3. [Data Audit & Deterministic Cleaning](#data-audit--deterministic-cleaning)
+4. [Leakage-Safe Pipeline & Verification Checks](#leakage-safe-pipeline--verification-checks)
+5. [Cross-Validated Model Progression](#cross-validated-model-progression)
+6. [Hyperparameter Search & One-SE Rule](#hyperparameter-search--one-se-rule)
+7. [Feature Selection & Log-Target Hypothesis](#feature-selection--log-target-hypothesis)
+8. [Final Held-Out Evaluation](#final-held-out-evaluation)
+9. [Quickstart & Reproducibility](#quickstart--reproducibility)
+10. [Repository Layout](#repository-layout)
+11. [AI Assistance Disclosure](#ai-assistance-disclosure)
 
-  `km_driven`             `km_driven`             Read from the odometer
-                                                  during inspection
+---
 
-  `mileage`               Numeric value parsed    Fuel efficiency from
-                          from `mileage`          the specification
-                                                  sheet; kmpl or km/kg
-                                                  for CNG/LPG
+## Dataset & Licensing
 
-  `engine_cc`             Numeric value parsed    Engine size from the
-                          from `engine`           specification sheet
+* **Dataset:** `Car details v3.csv` from the [CarDekho Vehicle Dataset on Kaggle](https://www.kaggle.com/datasets/nehalbirla/vehicle-dataset-from-cardekho) (Nehal Birla).
+* **Raw dimensions:** 8,128 rows × 13 columns covering Indian used-car listings.
+* **Licensing:** Distributed under ODbL (database) and DbCL (contents), permitting redistribution with attribution; the raw CSV is kept unmodified inside `data/`.
+* **Privacy:** Contains listing-level vehicle attributes only—no seller or buyer PII.
 
-  `max_power_bhp`         Numeric value parsed    Engine power from the
-                          from `max_power`        specification sheet
+---
 
-  `seats`                 `seats`                 Visible on the car and
-                                                  in its specification
+## Problem Framing & Feature Justification
 
-  `brand`                 First word of `name`    Make is known when the
-                                                  car is listed
+| Framing Element | Project Specification |
+| --- | --- |
+| **Prediction target** | `selling_price` (listed price in INR) |
+| **Unit of analysis** | One individual used-car listing |
+| **Primary business metric** | Mean Absolute Error (MAE in INR), communicating typical miss in currency terms |
+| **Reference baseline** | `DummyRegressor(strategy="median")` fit on training rows only |
 
-  `fuel`                  `fuel`                  Part of the car's
-                                                  specification
+### Pre-Offer Features
 
-  `seller_type`           `seller_type`           Individual or dealer is
-                                                  known when the car is
-                                                  offered
+All 11 model inputs are observable by a dealership buyer prior to quoting an offer:
 
-  `transmission`          `transmission`          Part of the car's
-                                                  specification
+| Engineered / Raw Feature | Derivation | Pre-Offer Availability |
+| --- | --- | --- |
+| `car_age` | `2020 - year` (anchored to dataset max year `2020`) | Registration year is stated on vehicle documents |
+| `km_driven` | `km_driven` (`float`) | Read directly from odometer |
+| `mileage` | Leading numeric value parsed from `mileage` | Published manufacturer/listing fuel economy (`kmpl` or `km/kg`) |
+| `engine_cc` | Leading numeric value parsed from `engine` | Engine displacement in cubic centimeters |
+| `max_power_bhp` | Leading numeric value parsed from `max_power` | Rated peak output in bhp |
+| `seats` | `seats` | Physical seating count |
+| `brand` | First token of `name` | Manufacturer make |
+| `fuel` | `fuel` | Fuel type (`Petrol`, `Diesel`, `CNG`, `LPG`) |
+| `seller_type` | `seller_type` | Seller channel (`Individual`, `Dealer`, `Trustmark Dealer`) |
+| `transmission` | `transmission` | Gearbox type (`Manual`, `Automatic`) |
+| `owner` | `owner` | Ownership tier from registration history |
 
-  `owner`                 `owner`                 Previous-owner
-                                                  information comes from
-                                                  registration papers
-  -----------------------------------------------------------------------
+### Excluded Columns
 
-### Excluded source columns
+| Raw Column | Reason for Exclusion |
+| --- | --- |
+| `name` | High cardinality (2,058 distinct trim strings); condensed to `brand` |
+| `torque` | Heterogeneous text formats (`Nm`, `kgm`, and RPM ranges) without a single reliable unit |
 
-  -----------------------------------------------------------------------
-  Column                              Reason
-  ----------------------------------- -----------------------------------
-  `name`                              Full model name has 2,058 distinct
-                                      values; its first word is retained
-                                      as `brand`
+No columns are generated post-sale or derived from `selling_price`.
 
-  `torque`                            Free text mixes Nm, kgm, and rpm
-                                      ranges and cannot be reliably
-                                      converted into one numeric value
-  -----------------------------------------------------------------------
+---
 
-No source column is known only after the sale or calculated from the
-target, so no column was removed for target leakage. `year`, `mileage`,
-`engine`, and `max_power` are retained through fixed transformations
-into numeric features.
+## Data Audit & Deterministic Cleaning
 
-## Data Audit and Cleaning
+Before splitting, `train.py` runs fixed, stateless data-quality checks (no distribution parameters are learned here):
 
-The audit is printed in section 1 of `train.py`.
+| Audit Finding | Count | Resolution |
+| --- | ---: | --- |
+| Raw rows | 8,128 | Starting table (13 columns) |
+| Exact row duplicates | 1,202 | Dropped prior to train/test split |
+| Near-duplicates (identical across all columns except `name`) | 19 | Dropped prior to train/test split |
+| Missing `mileage` / `engine` / `seats` | 221 each | Imputed inside CV folds |
+| Missing `max_power` | 215 | Imputed inside CV folds |
+| `mileage == 0` | 17 | Masked as `NaN` for fold imputation |
+| `max_power == 0` or unparseable text | 7 | Masked as `NaN` for fold imputation |
+| `km_driven < 1,000` on vehicles aged `>= 2` years | 1 | Masked as `NaN` for fold imputation |
+| `km_driven > 1,000,000` (`1,500,000` and `2,360,457`) | 2 | Masked as `NaN` for fold imputation |
+| `year > 2020` or `selling_price <= 0` | 0 | No anomalies found |
 
-  -------------------------------------------------------------------------
-  Audit check                                Result Treatment
-  ------------------------- ----------------------- -----------------------
-  Original dataset           8,128 rows, 13 columns ---
+* **Post-deduplication dataset:** **6,907 unique listings** (zero rows dropped for missing/anomalous feature values).
+* **Fuel-economy unit mix:** 7,819 raw rows report `kmpl`, while 88 CNG/LPG rows report `km/kg`; `fuel` is retained so the model can condition on fuel type.
 
-  Missing `mileage`                             221 Imputed inside the
-                                                    pipeline
+---
 
-  Missing `engine`                              221 Imputed inside the
-                                                    pipeline
+## Leakage-Safe Pipeline & Verification Checks
 
-  Missing `max_power`                           215 Imputed inside the
-                                                    pipeline
+### Train / Test Partition
 
-  Missing `torque`                              222 Column excluded
+* Single deterministic split on deduplicated rows: `train_test_split(..., test_size=0.2, random_state=42)`
+* **Training set:** 5,525 rows (0 internal duplicates)
+* **Held-out test set:** 1,382 rows (0 internal duplicates; 0 overlapping rows with training)
 
-  Missing `seats`                               221 Imputed inside the
-                                                    pipeline
+### ColumnTransformer Architecture
 
-  Exact duplicate rows                        1,202 Removed before
-                                                    splitting
+All imputers, polynomial expanders, scalers, and encoders sit inside one scikit-learn `Pipeline`:
 
-  Same listing with changed                      19 Removed before
-  name text                                         splitting
+| Branch | Features | Transformations |
+| --- | --- | --- |
+| `num` | `car_age`, `km_driven`, `mileage`, `engine_cc`, `max_power_bhp`, `seats` | `SimpleImputer(strategy="median")` → `PolynomialFeatures(degree=...)` → `StandardScaler()` |
+| `cat` | `brand`, `fuel`, `seller_type`, `transmission` | `SimpleImputer(strategy="most_frequent")` → `OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=20)` |
+| `ord` | `owner` | `SimpleImputer(strategy="most_frequent")` → `OrdinalEncoder(categories=[...], handle_unknown="use_encoded_value", unknown_value=-1)` |
 
-  `mileage = 0`                                  17 Set to missing
+* **Ordinal rank:** `Test Drive Car < First Owner < Second Owner < Third Owner < Fourth & Above Owner`.
+* **Rare/unseen brands:** Brands appearing fewer than 20 times in a training fold (13 marques, including Volvo, Jaguar, and Land Rover) map to a shared infrequent bucket, which also absorbs unseen makes at inference time.
 
-  `max_power = 0` or no                           7 Set to missing
-  number                                            
+### Automated Leakage & Robustness Checks
 
-  `km_driven < 1,000` on a                        1 Set to missing
-  car at least 2 years old                          
+1. **Scaler isolation:** Fitted `car_age` scaler mean equals **6.587511**, matching `X_train['car_age'].mean()` (**6.587511**) rather than the full 6,907-row mean (**6.583321**).
+2. **Unseen-category & missing-value probe:** Scoring a synthetic listing with `engine_cc=NaN` and unseen brand `"Tesla"` succeeds cleanly with a **370,000 INR** estimate.
 
-  `km_driven > 1,000,000`          2 (1,500,000 and Set to missing
-                                         2,360,457) 
+---
 
-  `year > 2020`                                   0 No action
+## Cross-Validated Model Progression
 
-  `selling_price <= 0`                            0 No action
-  -------------------------------------------------------------------------
+All candidates were evaluated on the exact same `KFold(n_splits=5, shuffle=True, random_state=42)` splits (negative scikit-learn scores negated before reporting):
 
-After duplicate removal, **6,907 rows** remain. No row is deleted
-because of an impossible measurement; the affected value is converted to
-missing and imputed.
+| Candidate Model | CV MAE (INR) | CV RMSE (INR) |
+| --- | ---: | ---: |
+| Median baseline (`DummyRegressor`) | 281,463 ± 13,053 | 541,157 ± 68,148 |
+| Plain `LinearRegression` | 147,914 ± 5,511 | 288,949 ± 42,828 |
+| `Ridge(alpha=1.0)` | 148,291 ± 5,369 | 288,609 ± 43,191 |
+| `Ridge(alpha=1.0)` + degree-2 polynomial features | 113,851 ± 4,388 | 214,466 ± 26,842 |
+| Tuned `Ridge(alpha=10)` + degree-3 polynomial features | 99,310 ± 4,089 | 190,406 ± 24,529 |
+| **Final: Tuned `Ridge` (`degree=3, alpha=10`) on `log(price)`** | **89,974 ± 5,556** | **199,345 ± 64,510** |
 
-Mileage units are: - **7,819 rows:** kmpl. - **88 rows:** km/kg for CNG
-and LPG cars.
+---
 
-The `fuel` feature identifies which mileage unit applies.
+## Hyperparameter Search & One-SE Rule
 
-## Modeling Approach
+`GridSearchCV` evaluated `prep__num__poly__degree` ∈ `{1, 2, 3, 4}` × `model__alpha` ∈ `{0.1, 1, 10, 100, 1000}` across 5 folds (**100 fits + 1 refit**):
 
-### Train-test split
+| Polynomial Degree | Ridge `alpha` | CV MAE (INR) |
+| ---: | ---: | ---: |
+| 4 | 10 | 98,610 ± 4,343 |
+| 3 | 10 | 99,310 ± 4,089 |
+| 3 | 1 | 100,105 ± 4,626 |
+| 4 | 1 | 100,554 ± 10,020 |
 
-A single split is performed after duplicate removal:
+Because `degree=4` sits on the upper grid boundary and improves CV MAE by only 700 INR (well inside the 4,343 INR fold standard deviation), the pipeline applies the **one-standard-error rule** (threshold ≤ 102,953 INR), selecting the lower-complexity interior point **`degree=3`, `alpha=10`**.
 
--   `train_test_split(test_size=0.2, random_state=42)`
--   **Training:** 5,525 rows.
--   **Test:** 1,382 rows.
+---
 
-The split checks report: - 0 duplicate rows inside the training set. - 0
-duplicate rows inside the test set. - 0 test rows also present in
-training.
+## Feature Selection & Log-Target Hypothesis
 
-### Leakage-safe preprocessing pipeline
+### Univariate Feature Selection (`SelectKBest(f_regression)`)
 
-A single scikit-learn `Pipeline` combines preprocessing (`prep`) and the
-estimator (`model`). Every learned preprocessing step is refitted inside
-each cross-validation fold.
+Tested inside the pipeline across 111 preprocessed columns (25 fits):
 
-  -------------------------------------------------------------------------------------------------------------------------
-  Branch                  Columns                 Pipeline steps
-  ----------------------- ----------------------- -------------------------------------------------------------------------
-  Numeric (`num`)         `car_age`, `km_driven`, `SimpleImputer(strategy="median")` → `PolynomialFeatures(degree=...)` →
-                          `mileage`, `engine_cc`, `StandardScaler`
-                          `max_power_bhp`,        
-                          `seats`                 
+| Retained Features (`k`) | 10 | 25 | 50 | 75 | All (111) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **CV MAE (INR)** | 193,084 | 155,823 | 127,656 | 105,325 | **99,310** |
 
-  Categorical (`cat`)     `brand`, `fuel`,        `SimpleImputer(strategy="most_frequent")` →
-                          `seller_type`,          `OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=20)`
-                          `transmission`          
+Univariate filtering degraded accuracy at every `k` because polynomial interaction terms lose predictive signal when separated; all 111 features were kept.
 
-  Ordinal (`ord`)         `owner`                 `SimpleImputer(strategy="most_frequent")` → `OrdinalEncoder`
-  -------------------------------------------------------------------------------------------------------------------------
+### Log-Target Hypothesis (`TransformedTargetRegressor`)
 
-The owner order is:
+* **Hypothesis:** Wrapping the tuned Ridge pipeline in `log` / `exp` target transformation will shrink heteroscedastic errors on mainstream listings and eliminate the 32 negative out-of-fold price predictions.
+* **Result:** 5-fold CV MAE dropped from 99,310 INR to **89,974 INR** (**-9,336 INR**, exceeding fold spread) with **0 negative predictions**. **Accepted.**
 
-`Test Drive Car < First < Second < Third < Fourth & Above`
+---
 
-Unknown ordinal values are encoded as `-1`.
+## Final Held-Out Evaluation
 
-Brands with fewer than 20 training listings are grouped into an
-infrequent category. This applies to 13 brands, including Jaguar, Volvo,
-and Land Rover. A brand not seen during training is routed to the
-infrequent category rather than causing an error.
+| Model | Test MAE (INR) | Test RMSE (INR) | Test MAPE | Test R² |
+| --- | ---: | ---: | ---: | ---: |
+| Median baseline | 264,579 | 482,359 | 79.0% | -0.0516 |
+| **Final DriveValue model** | **84,127** | **157,345** | **18.6%** | **0.8881** |
 
-### Leakage and robustness checks
+### Audit & Split Evolution
 
--   **Scaler check:** fitted `car_age` scaler mean = **6.587511**,
-    matching the training-set mean (**6.587511**). The mean across all
-    6,907 rows is **6.583321**. This confirms that the scaler learned
-    from training rows only.
--   **Unseen-category check:** a manually created car record with
-    missing `engine_cc` and unseen brand `Tesla` receives a prediction
-    of **370,000 INR** without an error.
+During development, the test evaluation block was printed four times. On the initial pass, an extreme odometer record (`2,360,457 km`) caused polynomial extrapolation blow-up, prompting the `km_driven > 1,000,000 -> NaN` audit rule (which also catches `1,500,000 km`). Subsequent refinements—adding the one-SE selection rule and removing 19 near-duplicate listings—were motivated by CV diagnostics rather than test metrics, though deduplication shifted the split so both extreme-odometer records now reside in training. Accordingly, **5-fold CV MAE (89,974 ± 5,556 INR)** is reported as the primary unbiased benchmark.
 
-## Model Comparison
+---
 
-All models are compared on the training set using the same five-fold
-cross-validation strategy and the same metrics.
+## Quickstart & Reproducibility
 
-  -----------------------------------------------------------------------
-  Model                              CV MAE (INR)           CV RMSE (INR)
-  ----------------------- ----------------------- -----------------------
-  Median baseline                281,463 ± 13,053        541,157 ± 68,148
+### 1. Environment Setup
 
-  Linear Regression               147,914 ± 5,511        288,949 ± 42,828
+```bash
+# Create and activate virtual environment
+python -m venv .venv
+# Windows PowerShell: .venv\Scripts\Activate.ps1
+# macOS / Linux:      source .venv/bin/activate
 
-  Ridge (`alpha=1.0`)             148,291 ± 5,369        288,609 ± 43,191
-
-  Ridge + Polynomial              113,851 ± 4,388        214,466 ± 26,842
-  Features (degree 2,                             
-  `alpha=1.0`)                                    
-
-  Tuned Ridge +                    99,310 ± 4,089        190,406 ± 24,529
-  Polynomial Features                             
-  (degree 3, `alpha=10`)                          
-
-  **Final: tuned model         **89,974 ± 5,556**    **199,345 ± 64,510**
-  trained on                                      
-  `log(price)`**                                  
-  -----------------------------------------------------------------------
-
-One `KFold(n_splits=5, shuffle=True, random_state=42)` object is reused
-for model comparison, hyperparameter search, feature selection,
-out-of-fold predictions, and the learning curve. Scikit-learn returns
-negative error scores; their signs are flipped before reporting.
-
-## Hyperparameter Tuning
-
-`GridSearchCV` searches the full pipeline over:
-
--   `model__alpha`: `0.1`, `1`, `10`, `100`, `1000`.
--   `prep__num__poly__degree`: `1`, `2`, `3`, `4`.
-
-This gives **20 parameter combinations × 5 folds = 100 fits**, plus one
-refit. The script counts and prints the expected fits before starting
-the search.
-
-### Top-ranked settings
-
-    Polynomial degree   Ridge alpha       CV MAE (INR)
-  ------------------- ------------- ------------------
-                    4            10     98,610 ± 4,343
-                    3            10     99,310 ± 4,089
-                    3             1    100,105 ± 4,626
-                    4             1   100,554 ± 10,020
-
-The raw best setting (degree 4, `alpha=10`) is at the edge of the tested
-degree range. Its 700 INR gain over degree 3 is much smaller than the
-fold spread of 4,343 INR, so it is not strong evidence of a better
-model.
-
-The script therefore applies the **one-standard-error rule**. Among
-settings within one spread of the best (CV MAE ≤ 102,953), it selects
-the lowest polynomial degree and then the largest alpha.
-
-**Selected setting: polynomial degree 3, Ridge alpha 10.** This setting
-is inside both search ranges.
-
-## Feature Selection Experiment
-
-`SelectKBest(f_regression)` is tested inside the pipeline after
-preprocessing, across the same folds. The preprocessed feature space
-contains 111 features; the experiment requires 25 fits.
-
-  Number of selected features (`k`)          10        25        50        75    All (111)
-  ----------------------------------- --------- --------- --------- --------- ------------
-  CV MAE (INR)                          193,084   155,823   127,656   105,325   **99,310**
-
-Feature selection worsened performance at every tested value of `k`.
-Keeping all features performed best. Polynomial terms work together, and
-a one-feature-at-a-time score can discard useful combinations.
-Therefore, no feature-selection step is included in the final model.
-
-## Log-Price Hypothesis
-
-**Hypothesis stated before testing:** residuals from the tuned model
-increase with car price, and the model produces 32 negative price
-predictions. Modeling the logarithm of price may reduce MAE and
-eliminate negative predictions.
-
-**Result:** CV MAE improves from 99,310 to **89,974 INR**, a reduction
-of **9,336 INR**, larger than the fold spread. The final approach
-produces **zero negative predictions**.
-
-**Conclusion: Accepted.** Segment-level error details are documented in
-[`error_analysis_report.md`](error_analysis_report.md).
-
-## Final Test Results
-
-The final test evaluation uses the 1,382 held-out listings.
-
-  --------------------------------------------------------------------------
-  Model               MAE (INR)     RMSE (INR)           MAPE             R²
-  -------------- -------------- -------------- -------------- --------------
-  Median                264,579        482,359          79.0%        -0.0516
-  baseline                                                    
-
-  **Final            **84,127**    **157,345**      **18.6%**     **0.8881**
-  DriveValue                                                  
-  model**                                                     
-  --------------------------------------------------------------------------
-
-The final model's typical error is **84,127 INR**, which is **68.2%
-lower** than the baseline's 264,579 INR. Its test MAE is 5,847 INR below
-the cross-validated MAE of 89,974 INR, approximately one fold standard
-deviation. The final model produces zero negative predictions on the
-test set.
-
-### Test-set development note
-
-The test score was printed four times while the pipeline was being
-developed. The first full run produced one implausibly high test
-prediction for a listing with 2,360,457 km on the odometer. The audit
-had missed this impossible value, so the rule
-`km_driven > 1,000,000 → missing` was added; it also covers the
-1,500,000 km listing. This was the one change prompted by inspecting the
-test set. The value is impossible for a car, so the rule belongs in the
-data audit, but the development history is disclosed here.
-
-Two later changes were not driven by the test score: - The
-one-standard-error rule was introduced after the degree-4 search result
-was found at the edge of the tested range. - The same-listing duplicate
-rule was introduced after the duplicate check found test rows matching
-training rows.
-
-Removing the 19 same-listing duplicates changed the split. Both listings
-with impossible odometer values are now in the training set.
-
-Because the test set was inspected during development, its final score
-is **not a fully untouched estimate**. Cross-validated MAE is therefore
-reported as the main performance estimate.
-
-## Reproducibility
-
-### Requirements
-
-The project uses the package versions recorded in `requirements.txt`.
-
-### Run locally
-
-``` bash
-# Windows (PowerShell)
-py -m venv .venv
-.venv\Scripts\Activate.ps1
-
-# Windows (Command Prompt)
-.venv\Scripts\activate
-
-# macOS / Linux
-python3 -m venv .venv
-source .venv/bin/activate
-
-# From the project directory, with the virtual environment active
 pip install -r requirements.txt
-python train.py
-python check_model.py
-```
-
-### What the scripts do
-
-**1. Train the model**
-
-``` bash
-python train.py
-```
-
-Reads `config.json` and the raw dataset, then prints sections 1--12:
-audit, split, scaler check, model comparison, tuning, feature selection,
-error analysis, hypothesis test, learning curve, final test, and
-saved-run information.
-
-The run creates:
-
--   `runs/run_01/model.joblib`
--   `runs/run_01/metrics.json`
--   `runs/run_01/oof_errors.csv` --- actual, predicted, residual, and
-    absolute error for every training row using out-of-fold predictions
--   `runs/run_01/residuals_tuned.png`
--   `runs/run_01/residuals_final.png`
--   `runs/run_01/learning_curve.png`
-
-The recorded run took **12 seconds on a 2-core machine**. Its printed
-output is saved in `runs/run_01/train_output.txt`; the README and
-manager's report figures can be traced to this output.
-
-**2. Verify the saved model**
-
-``` bash
-python check_model.py
-```
-
-Reloads `model.joblib`, prints the saved and current scikit-learn
-versions, trains a fresh model using the saved settings, and compares
-predictions.
-
-Expected verification output:
-
-``` text
-Identical predictions: True
-```
-
-The largest absolute difference across the 5,525 training rows is
-**0.0**.
-
-**3. Repeat the experiment**
-
-Running `train.py` twice produces identical printed output, an identical
-`metrics.json`, and an identical `model.joblib`.
-
-### Configuration
-
-All experiment settings are stored in `config.json`, including:
-
--   Random seed and reference year.
--   Odometer limit and test size.
--   Cross-validation folds and run name.
--   Rare-category threshold.
--   Candidate model settings and search grid.
--   Feature-selection sizes and learning-curve sizes.
-
-Changing `run_name` writes results to a new folder under `runs/`. Seed
-**42** is used for NumPy, the train-test split, KFold, and Ridge.
-
-## Project Structure
-
-``` text
-drivevalue/
-├── train.py                    # Complete experiment, configured through config.json
-├── check_model.py              # Reloads the saved model and verifies predictions
-├── config.json                 # Experiment settings
-├── requirements.txt            # Dependencies and versions used
-├── error_analysis_report.md    # Manager-facing segment-level error analysis
-├── README.md                   # Project documentation
-├── data/
-│   └── Car details v3.csv       # Original raw dataset, unchanged
-└── runs/
-    └── run_01/
-        ├── model.joblib
-        ├── metrics.json
-        ├── oof_errors.csv
-        ├── residuals_tuned.png
-        ├── residuals_final.png
-        ├── learning_curve.png
-        └── train_output.txt
-```
-
-## AI Use
-
-An AI assistant helped write and review the code and documentation. Its
-output was checked by executing the scripts:
-
--   Every number in this README and the manager's report is copied from
-    `train.py` output.
--   Two runs produce identical metrics.
--   The NumPy recomputation matches scikit-learn.
--   `check_model.py` reports `Identical predictions: True`.
-
-------------------------------------------------------------------------
-
-::: {align="center"}
-**DriveValue · Used-Car Price Estimator**\
-*Course 3 --- Independent Project 5*\
-**Abdelrahman Mohamed**
-:::

@@ -1,122 +1,100 @@
+"""Verify persisted DriveValue artifacts against a freshly refitted estimator."""
 
-"""Reload the saved DriveValue model and check it against a freshly trained one."""
+from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
+from typing import Any
 
 import joblib
 import numpy as np
+import pandas as pd
 import sklearn
 
 from train import (
-    make_model_pipeline,
-    read_settings,
-    read_listings,
-    wrap_log_price,
+    as_log_target,
+    build_estimator,
     build_feature_table,
-    drop_repeated_listings,
-    make_train_test,
+    deduplicate_listings,
+    load_config,
+    split_dataset,
 )
 
 
-def load_saved_run(settings):
-    artifacts_path = Path("runs") / settings["run_name"]
+def fetch_artifacts(cfg: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+    run_dir = Path("runs") / cfg["run_name"]
+    metrics_path = run_dir / "metrics.json"
+    model_path = run_dir / "model.joblib"
 
-    with open(artifacts_path / "metrics.json", encoding="utf-8") as f:
-        run_info = json.load(f)
-
-    stored_model = joblib.load(artifacts_path / "model.joblib")
-
-    return run_info, stored_model
-
-
-def report_run_details(run_info):
-    print("Saved scikit-learn version:",
-          run_info["versions"]["scikit-learn"])
-
-    print("Current scikit-learn version:",
-          sklearn.__version__)
-
-    print("Saved final model settings:",
-          run_info["final_model"])
+    metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    model = joblib.load(model_path)
+    return metrics, model
 
 
-def rebuild_training_data(settings):
-    listings = read_listings(settings)
+def print_metadata(metrics: dict[str, Any]) -> None:
+    saved_version = metrics.get("versions", {}).get("scikit-learn", "unknown")
+    print(f"Saved scikit-learn version: {saved_version}")
+    print(f"Current scikit-learn version: {sklearn.__version__}")
+    print("Saved final model settings:", metrics["final_model"])
 
-    listings, _ = drop_repeated_listings(listings)
 
-    feature_table = build_feature_table(
-        listings,
-        settings["reference_year"],
-        settings["max_km_driven"],
+def prepare_training_split(cfg: dict[str, Any]) -> tuple[pd.DataFrame, pd.Series]:
+    raw_df = pd.read_csv(cfg["data_path"])
+    cleaned, _ = deduplicate_listings(raw_df)
+    features = build_feature_table(
+        cleaned,
+        ref_year=cfg["reference_year"],
+        km_cap=cfg["max_km_driven"],
     )
+    X_train, _, y_train, _ = split_dataset(features, cfg)
+    return X_train, y_train
 
-    train_features, _, train_target, _ = make_train_test(
-        feature_table,
-        settings,
+
+def fit_reference_model(
+    cfg: dict[str, Any],
+    metrics: dict[str, Any],
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+) -> Any:
+    spec = metrics["final_model"]
+    estimator = build_estimator(
+        seed=int(metrics["seed"]),
+        degree=int(spec["degree"]),
+        alpha=float(spec["alpha"]),
+        min_freq=int(cfg["min_category_count"]),
     )
-
-    return train_features, train_target
-
-
-def retrain_model(settings, run_info, train_features, train_target):
-    model_params = run_info["final_model"]
-
-    new_model = make_model_pipeline(
-        run_info["seed"],
-        degree=model_params["degree"],
-        alpha=model_params["alpha"],
-        min_count=settings["min_category_count"],
-    )
-
-    if model_params["log_target"]:
-        new_model = wrap_log_price(new_model)
-
-    new_model.fit(train_features, train_target)
-
-    return new_model
+    if spec.get("log_target"):
+        estimator = as_log_target(estimator)
+    estimator.fit(X_train, y_train)
+    return estimator
 
 
-def compare_predictions(stored_model, new_model, train_features):
-    stored_output = stored_model.predict(train_features)
-    new_output = new_model.predict(train_features)
+def assert_prediction_parity(saved_model: Any, fresh_model: Any, X_train: pd.DataFrame) -> None:
+    saved_preds = saved_model.predict(X_train)
+    fresh_preds = fresh_model.predict(X_train)
+    max_diff = float(np.max(np.abs(saved_preds - fresh_preds)))
 
-    max_gap = np.abs(stored_output - new_output).max()
-
-    print(
-        f"Largest absolute difference on "
-        f"{len(train_features)} training rows: {max_gap}"
-    )
-
-    print(
-        "Identical predictions:",
-        np.array_equal(stored_output, new_output),
-    )
+    print(f"Largest absolute difference on {len(X_train)} training rows: {max_diff}")
+    print("Identical predictions:", bool(np.array_equal(saved_preds, fresh_preds)))
 
 
-def run_verification():
-    settings = read_settings()
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Reload and verify a saved DriveValue model.")
+    parser.add_argument("--config", default="config.json", help="Path to JSON configuration file.")
+    return parser.parse_args()
 
-    run_info, stored_model = load_saved_run(settings)
 
-    report_run_details(run_info)
+def main(config_path: str | Path = "config.json") -> None:
+    cfg = load_config(config_path)
+    metrics, saved_model = fetch_artifacts(cfg)
+    print_metadata(metrics)
 
-    train_features, train_target = rebuild_training_data(settings)
-
-    new_model = retrain_model(
-        settings,
-        run_info,
-        train_features,
-        train_target,
-    )
-
-    compare_predictions(
-        stored_model,
-        new_model,
-        train_features,
-    )
+    X_train, y_train = prepare_training_split(cfg)
+    fresh_model = fit_reference_model(cfg, metrics, X_train, y_train)
+    assert_prediction_parity(saved_model, fresh_model, X_train)
 
 
 if __name__ == "__main__":
-    run_verification()
+    args = parse_args()
+    main(args.config)

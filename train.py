@@ -1,8 +1,12 @@
-"""DriveValue: leakage-safe used-car price estimator with a segment-level error analysis."""
+"""DriveValue training pipeline: leakage-safe regression, CV selection, and OOF diagnostics."""
 
+from __future__ import annotations
+
+import argparse
 import json
-from itertools import product
+import math
 from pathlib import Path
+from typing import Any
 
 import joblib
 import matplotlib.pyplot as plt
@@ -15,515 +19,715 @@ from sklearn.feature_selection import SelectKBest, f_regression
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LinearRegression, Ridge
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-from sklearn.model_selection import GridSearchCV, KFold, cross_val_predict, cross_validate, learning_curve, train_test_split
+from sklearn.model_selection import (
+    GridSearchCV,
+    KFold,
+    cross_val_predict,
+    cross_validate,
+    learning_curve,
+    train_test_split,
+)
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, PolynomialFeatures, StandardScaler
 
 # ---------------------------------------------------------------------------
-# Constants
+# Schema & domain rules
 # ---------------------------------------------------------------------------
-PRICE_COLUMN = 'selling_price'
-NUMERIC_FEATURES = ['car_age', 'km_driven', 'mileage', 'engine_cc', 'max_power_bhp', 'seats']
-CATEGORY_FEATURES = ['brand', 'fuel', 'seller_type', 'transmission']
-RANKED_FEATURES = ['owner']
-OWNER_LEVELS = ['Test Drive Car', 'First Owner', 'Second Owner', 'Third Owner', 'Fourth & Above Owner']
-DROPPED_COLUMNS = {
-    'name': 'full model name (2,058 different values); only its first word is kept as brand',
-    'torque': 'free text that mixes Nm and kgm and rpm ranges, it cannot be turned into one number reliably',
+TARGET_COL = "selling_price"
+NUM_COLS = ["car_age", "km_driven", "mileage", "engine_cc", "max_power_bhp", "seats"]
+CAT_COLS = ["brand", "fuel", "seller_type", "transmission"]
+ORD_COLS = ["owner"]
+
+OWNER_RANK = [
+    "Test Drive Car",
+    "First Owner",
+    "Second Owner",
+    "Third Owner",
+    "Fourth & Above Owner",
+]
+
+EXCLUDED_COLS = {
+    "name": "2,058 unique trim strings; brand token is extracted instead",
+    "torque": "inconsistent units (Nm, kgm, rpm) prevent reliable numeric parsing",
 }
-SEGMENT_COLUMNS = ['price_band', 'age_group', 'brand_group']
 
-pd.set_option('display.width', 160)
-pd.set_option('display.max_columns', 20)
+SEGMENTS = ["price_band", "age_group", "brand_group"]
 
-
-# ---------------------------------------------------------------------------
-# Loading and preparing data
-# ---------------------------------------------------------------------------
-def read_settings(path='config.json'):
-    with open(path, encoding='utf-8') as settings_file:
-        return json.load(settings_file)
-
-
-def read_listings(settings):
-    return pd.read_csv(settings['data_path'])
-
-
-def drop_repeated_listings(listings):
-    """Exact duplicate rows, then the same car listed twice with only the variant name text changed."""
-    listings = listings.drop_duplicates()
-    renamed_copy = listings.duplicated(subset=[c for c in listings.columns if c != 'name'])
-    return listings[~renamed_copy], int(renamed_copy.sum())
-
-
-def leading_number(text_column):
-    return pd.to_numeric(text_column.str.split().str[0], errors='coerce')
-
-
-def build_feature_table(listings, reference_year, km_limit):
-    """Fixed rules only (nothing learned from the data), so this is safe before the split."""
-    table = pd.DataFrame({
-        'car_age': reference_year - listings['year'],
-        'km_driven': listings['km_driven'].astype(float),
-        'mileage': leading_number(listings['mileage']),
-        'engine_cc': leading_number(listings['engine']),
-        'max_power_bhp': leading_number(listings['max_power']),
-        'seats': listings['seats'],
-        'brand': listings['name'].str.split().str[0],
-        'fuel': listings['fuel'],
-        'seller_type': listings['seller_type'],
-        'transmission': listings['transmission'],
-        'owner': listings['owner'],
-        PRICE_COLUMN: listings[PRICE_COLUMN].astype(float),
-    })
-    # impossible values become missing and are imputed inside the Pipeline, no row is deleted for them
-    table.loc[table['mileage'] == 0, 'mileage'] = np.nan
-    table.loc[table['max_power_bhp'] == 0, 'max_power_bhp'] = np.nan
-    table.loc[(table['km_driven'] < 1000) & (table['car_age'] >= 2), 'km_driven'] = np.nan
-    table.loc[table['km_driven'] > km_limit, 'km_driven'] = np.nan
-    return table
-
-
-def make_train_test(table, settings):
-    features = table.drop(columns=PRICE_COLUMN)
-    prices = table[PRICE_COLUMN]
-    return train_test_split(features, prices, test_size=settings['test_size'], random_state=settings['seed'])
+pd.set_option("display.width", 160)
+pd.set_option("display.max_columns", 20)
 
 
 # ---------------------------------------------------------------------------
-# Models
+# I/O & pre-split preparation
 # ---------------------------------------------------------------------------
-def make_model_pipeline(seed, degree=1, alpha=1.0, min_count=20, estimator=None, select_k=None):
-    numeric_steps = Pipeline([
-        ('impute', SimpleImputer(strategy='median')),
-        ('poly', PolynomialFeatures(degree=degree, include_bias=False)),
-        ('scale', StandardScaler()),
-    ])
-    # rare brands share one 'infrequent' column, and a brand never seen in training lands there too
-    category_steps = Pipeline([
-        ('impute', SimpleImputer(strategy='most_frequent')),
-        ('onehot', OneHotEncoder(handle_unknown='infrequent_if_exist', min_frequency=min_count)),
-    ])
-    # owner has a natural order, an unknown value gets -1 instead of an error
-    ranked_steps = Pipeline([
-        ('impute', SimpleImputer(strategy='most_frequent')),
-        ('ordinal', OrdinalEncoder(categories=[OWNER_LEVELS], handle_unknown='use_encoded_value', unknown_value=-1)),
-    ])
-    preprocessor = ColumnTransformer([('num', numeric_steps, NUMERIC_FEATURES),
-                                      ('cat', category_steps, CATEGORY_FEATURES),
-                                      ('ord', ranked_steps, RANKED_FEATURES)],
-                                     sparse_threshold=0.0)
-    steps = [('prep', preprocessor)]
+def load_config(config_path: str | Path = "config.json") -> dict[str, Any]:
+    return json.loads(Path(config_path).read_text(encoding="utf-8"))
+
+
+def parse_leading_float(series: pd.Series) -> pd.Series:
+    tokens = series.astype("string").str.strip().str.split().str[0]
+    return pd.to_numeric(tokens, errors="coerce")
+
+
+def deduplicate_listings(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    dedup_exact = df.drop_duplicates()
+    non_name_cols = [col for col in df.columns if col != "name"]
+    dup_renamed_mask = dedup_exact.duplicated(subset=non_name_cols)
+    cleaned = dedup_exact.loc[~dup_renamed_mask].copy()
+    return cleaned, int(dup_renamed_mask.sum())
+
+
+def apply_sanity_masks(frame: pd.DataFrame, ref_year: int, km_cap: float) -> pd.DataFrame:
+    out = frame.copy()
+    zero_mileage = out["mileage"] == 0
+    zero_power = out["max_power_bhp"] == 0
+    implausible_low_km = (out["km_driven"] < 1000) & (out["car_age"] >= 2)
+    implausible_high_km = out["km_driven"] > km_cap
+
+    out.loc[zero_mileage, "mileage"] = np.nan
+    out.loc[zero_power, "max_power_bhp"] = np.nan
+    out.loc[implausible_low_km, "km_driven"] = np.nan
+    out.loc[implausible_high_km, "km_driven"] = np.nan
+    return out
+
+
+def build_feature_table(raw_df: pd.DataFrame, ref_year: int, km_cap: float) -> pd.DataFrame:
+    # Deterministic feature engineering only; no statistics are fit here.
+    brands = raw_df["name"].astype("string").str.strip().str.split().str[0]
+    base = pd.DataFrame(
+        {
+            "car_age": ref_year - raw_df["year"],
+            "km_driven": raw_df["km_driven"].astype(float),
+            "mileage": parse_leading_float(raw_df["mileage"]),
+            "engine_cc": parse_leading_float(raw_df["engine"]),
+            "max_power_bhp": parse_leading_float(raw_df["max_power"]),
+            "seats": raw_df["seats"],
+            "brand": brands,
+            "fuel": raw_df["fuel"],
+            "seller_type": raw_df["seller_type"],
+            "transmission": raw_df["transmission"],
+            "owner": raw_df["owner"],
+            TARGET_COL: raw_df[TARGET_COL].astype(float),
+        }
+    )
+    return apply_sanity_masks(base, ref_year=ref_year, km_cap=km_cap)
+
+
+def split_dataset(table: pd.DataFrame, cfg: dict[str, Any]):
+    X = table.drop(columns=TARGET_COL)
+    y = table[TARGET_COL]
+    return train_test_split(X, y, test_size=cfg["test_size"], random_state=cfg["seed"])
+
+
+# ---------------------------------------------------------------------------
+# Pipeline construction
+# ---------------------------------------------------------------------------
+def build_preprocessor(poly_degree: int, min_freq: int) -> ColumnTransformer:
+    num_branch = Pipeline(
+        [
+            ("impute", SimpleImputer(strategy="median")),
+            ("poly", PolynomialFeatures(degree=poly_degree, include_bias=False)),
+            ("scale", StandardScaler()),
+        ]
+    )
+    cat_branch = Pipeline(
+        [
+            ("impute", SimpleImputer(strategy="most_frequent")),
+            ("onehot", OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=min_freq)),
+        ]
+    )
+    ord_branch = Pipeline(
+        [
+            ("impute", SimpleImputer(strategy="most_frequent")),
+            (
+                "ordinal",
+                OrdinalEncoder(
+                    categories=[OWNER_RANK],
+                    handle_unknown="use_encoded_value",
+                    unknown_value=-1,
+                ),
+            ),
+        ]
+    )
+    return ColumnTransformer(
+        transformers=[
+            ("num", num_branch, NUM_COLS),
+            ("cat", cat_branch, CAT_COLS),
+            ("ord", ord_branch, ORD_COLS),
+        ],
+        sparse_threshold=0.0,
+    )
+
+
+def build_estimator(
+    seed: int,
+    degree: int = 1,
+    alpha: float = 1.0,
+    min_freq: int = 20,
+    regressor: Any | None = None,
+    select_k: int | str | None = None,
+) -> Pipeline:
+    steps: list[tuple[str, Any]] = [("prep", build_preprocessor(degree, min_freq))]
     if select_k is not None:
-        steps.append(('select', SelectKBest(f_regression, k=select_k)))
-    steps.append(('model', estimator if estimator is not None else Ridge(alpha=alpha, random_state=seed)))
+        steps.append(("select", SelectKBest(score_func=f_regression, k=select_k)))
+    chosen_reg = regressor if regressor is not None else Ridge(alpha=alpha, random_state=seed)
+    steps.append(("model", chosen_reg))
     return Pipeline(steps)
 
 
-def wrap_log_price(model):
-    return TransformedTargetRegressor(regressor=model, func=np.log, inverse_func=np.exp)
+def as_log_target(estimator: Any) -> TransformedTargetRegressor:
+    return TransformedTargetRegressor(regressor=estimator, func=np.log, inverse_func=np.exp)
 
 
 # ---------------------------------------------------------------------------
-# Evaluation helpers
+# Metrics & segmentation
 # ---------------------------------------------------------------------------
-def score_folds(model, features, prices, folds):
-    """MAE and RMSE per fold in INR, with scikit-learn's negative sign flipped."""
-    raw_scores = cross_validate(model, features, prices, cv=folds,
-                                scoring=['neg_mean_absolute_error', 'neg_root_mean_squared_error'],
-                                return_train_score=True)
-    return {'mae': -raw_scores['test_neg_mean_absolute_error'],
-            'rmse': -raw_scores['test_neg_root_mean_squared_error'],
-            'train_mae': -raw_scores['train_neg_mean_absolute_error']}
+def evaluate_cv(model: Any, X: pd.DataFrame, y: pd.Series, cv: KFold) -> dict[str, np.ndarray]:
+    res = cross_validate(
+        model,
+        X,
+        y,
+        cv=cv,
+        scoring=["neg_mean_absolute_error", "neg_root_mean_squared_error"],
+        return_train_score=True,
+    )
+    return {
+        "mae": -res["test_neg_mean_absolute_error"],
+        "rmse": -res["test_neg_root_mean_squared_error"],
+        "train_mae": -res["train_neg_mean_absolute_error"],
+    }
 
 
-def mean_and_std(scores):
-    return {metric: [float(values.mean()), float(values.std())] for metric, values in scores.items()}
+def summarize_scores(arrays: dict[str, np.ndarray]) -> dict[str, list[float]]:
+    return {k: [float(v.mean()), float(v.std())] for k, v in arrays.items()}
 
 
-def out_of_fold_table(model, features, prices, folds):
-    """Every training row is predicted by a model that did not see it."""
-    estimates = cross_val_predict(model, features, prices, cv=folds)
-    table = features.copy()
-    table['actual'] = prices
-    table['predicted'] = estimates
-    table['residual'] = table['actual'] - table['predicted']
-    table['abs_error'] = table['residual'].abs()
-    table['pct_error'] = 100 * table['abs_error'] / table['actual']
-    return table
+def compute_oof_errors(model: Any, X: pd.DataFrame, y: pd.Series, cv: KFold) -> pd.DataFrame:
+    preds = cross_val_predict(model, X, y, cv=cv)
+    frame = X.copy()
+    frame["actual"] = y
+    frame["predicted"] = preds
+    frame["residual"] = frame["actual"] - frame["predicted"]
+    frame["abs_error"] = frame["residual"].abs()
+    frame["pct_error"] = 100.0 * frame["abs_error"] / frame["actual"]
+    return frame
 
 
-def label_segments(error_table, min_rows):
-    """Segments for analysis only: the price band comes from the actual price and is never a feature."""
-    error_table = error_table.copy()
-    error_table['price_band'] = pd.cut(
-        error_table['actual'], bins=[0, 200_000, 400_000, 700_000, 1_500_000, np.inf],
-        right=False, labels=['under 200k', '200k-400k', '400k-700k', '700k-1.5M', '1.5M and up'])
-    error_table['age_group'] = pd.cut(error_table['car_age'], bins=[-1, 3, 7, 11, np.inf],
-                                      labels=['0-3 years', '4-7 years', '8-11 years', '12+ years'])
-    brand_counts = error_table['brand'].value_counts()
-    is_common = error_table['brand'].map(brand_counts) >= min_rows
-    error_table['brand_group'] = error_table['brand'].where(is_common, 'Other brands')
-    return error_table
+def attach_segments(oof: pd.DataFrame, min_brand_rows: int) -> pd.DataFrame:
+    out = oof.copy()
+    out["price_band"] = pd.cut(
+        out["actual"],
+        bins=[0, 200_000, 400_000, 700_000, 1_500_000, np.inf],
+        right=False,
+        labels=["under 200k", "200k-400k", "400k-700k", "700k-1.5M", "1.5M and up"],
+    )
+    out["age_group"] = pd.cut(
+        out["car_age"],
+        bins=[-1, 3, 7, 11, np.inf],
+        labels=["0-3 years", "4-7 years", "8-11 years", "12+ years"],
+    )
+    counts = out["brand"].value_counts()
+    common_mask = out["brand"].map(counts) >= min_brand_rows
+    out["brand_group"] = out["brand"].where(common_mask, "Other brands")
+    return out
 
 
-def summarise_segment(error_table, column):
-    summary_table = error_table.groupby(column, observed=True).agg(
-        n=('residual', 'size'), MAE=('abs_error', 'mean'),
-        pct_error=('pct_error', 'mean'), bias=('residual', 'mean'))
-    summary_table[['MAE', 'bias']] = summary_table[['MAE', 'bias']].round().astype(int)
-    summary_table['pct_error'] = summary_table['pct_error'].round(1)
-    return summary_table
-
-
-# ---------------------------------------------------------------------------
-# Plots
-# ---------------------------------------------------------------------------
-def save_figure(figure, path):
-    figure.savefig(path, dpi=150, bbox_inches='tight')
-    plt.close(figure)
-    print('Saved', path)
-
-
-def plot_residuals(error_table, path, title):
-    figure, axis = plt.subplots(figsize=(8, 5))
-    axis.scatter(error_table['predicted'] / 1000, error_table['residual'] / 1000, s=6, alpha=0.3, color='#2a6fb0')
-    axis.axhline(0, color='#444444', linewidth=1)
-    axis.set_title(title)
-    axis.set_xlabel('Predicted price (thousand INR)')
-    axis.set_ylabel('Residual = actual - predicted (thousand INR)')
-    save_figure(figure, path)
-
-
-def plot_learning_curve(curve, path):
-    figure, axis = plt.subplots(figsize=(8, 5))
-    axis.plot(curve['train_size'], curve['train_MAE'] / 1000, marker='o', label='training error')
-    axis.plot(curve['train_size'], curve['val_MAE'] / 1000, marker='o', label='validation error (5-fold CV)')
-    axis.set_title('Learning curve of the final model (training data only)')
-    axis.set_xlabel('Number of training rows')
-    axis.set_ylabel('MAE (thousand INR)')
-    axis.legend()
-    save_figure(figure, path)
+def segment_summary(oof: pd.DataFrame, col: str) -> pd.DataFrame:
+    tbl = oof.groupby(col, observed=True).agg(
+        n=("residual", "size"),
+        MAE=("abs_error", "mean"),
+        pct_error=("pct_error", "mean"),
+        bias=("residual", "mean"),
+    )
+    tbl[["MAE", "bias"]] = tbl[["MAE", "bias"]].round().astype(int)
+    tbl["pct_error"] = tbl["pct_error"].round(1)
+    return tbl
 
 
 # ---------------------------------------------------------------------------
-# Experiment steps (numbers match the printed sections)
+# Visualization
 # ---------------------------------------------------------------------------
-def print_audit(listings, reference_year, km_limit):
-    print('Rows:', len(listings), '| columns:', listings.shape[1])
-    column_info = pd.DataFrame({'dtype': listings.dtypes.astype(str), 'missing': listings.isna().sum()})
-    print(column_info.to_string())
-    print('Duplicate rows (all 13 columns equal):', listings.duplicated().sum())
-    power = leading_number(listings['max_power'])
-    print('Impossible values set to missing:')
-    print('  mileage = 0:', (leading_number(listings['mileage']) == 0).sum())
-    print('  max_power = 0 or no number:', ((power == 0) | (power.isna() & listings['max_power'].notna())).sum())
-    print('  km_driven under 1,000 on a car 2+ years old:',
-          ((listings['km_driven'] < 1000) & (reference_year - listings['year'] >= 2)).sum())
-    print(f'  km_driven above {km_limit:,}:', (listings['km_driven'] > km_limit).sum(),
-          sorted(listings.loc[listings['km_driven'] > km_limit, 'km_driven'].unique().tolist()))
-    print('  year after the reference year:', (listings['year'] > reference_year).sum())
-    print('  selling_price <= 0:', (listings[PRICE_COLUMN] <= 0).sum())
-    print('Mileage units:', listings['mileage'].str.split().str[1].value_counts().to_dict())
-    print('Removed columns:')
-    for column, reason in DROPPED_COLUMNS.items():
-        print(f'  {column}: {reason}')
+def write_plot(fig: plt.Figure, out_path: Path) -> None:
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print("Saved", out_path)
 
 
-def prepare_data(settings):
-    """Step 1: audit the raw file and remove duplicate listings before the split."""
-    print('=== 1. Data audit ===')
-    listings = read_listings(settings)
-    print_audit(listings, settings['reference_year'], settings['max_km_driven'])
-    listings, renamed_count = drop_repeated_listings(listings)
-    print('Same listing repeated with only the name text changed:', renamed_count)
-    print('Rows after removing duplicates:', len(listings))
-    table = build_feature_table(listings, settings['reference_year'], settings['max_km_driven'])
-    print('Features:', NUMERIC_FEATURES + CATEGORY_FEATURES + RANKED_FEATURES)
-    missing = table.isna().sum()
-    print('Missing values after the fixed rules:', missing[missing > 0].to_dict())
-    return listings, table
+def render_residual_chart(oof: pd.DataFrame, out_path: Path, title: str) -> None:
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.scatter(oof["predicted"] / 1000.0, oof["residual"] / 1000.0, s=6, alpha=0.3, color="#2a6fb0")
+    ax.axhline(0, color="#444444", linewidth=1)
+    ax.set_title(title)
+    ax.set_xlabel("Predicted price (thousand INR)")
+    ax.set_ylabel("Residual = actual - predicted (thousand INR)")
+    write_plot(fig, out_path)
 
 
-def split_and_report(table, settings):
-    """Step 2: one seeded split; the test set is locked away until step 11."""
-    print('\n=== 2. Split ===')
-    train_features, test_features, train_prices, test_prices = make_train_test(table, settings)
-    train_rows = train_features.assign(price=train_prices)
-    test_rows = test_features.assign(price=test_prices)
-    print('Train rows:', len(train_features), '| test rows:', len(test_features))
-    print('Duplicates inside train:', train_rows.duplicated().sum(), '| inside test:', test_rows.duplicated().sum(),
-          '| test rows also in train:', len(test_rows.merge(train_rows, how='inner')))
-    return train_features, test_features, train_prices, test_prices
+def render_learning_curve(curve_df: pd.DataFrame, out_path: Path) -> None:
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.plot(curve_df["train_size"], curve_df["train_MAE"] / 1000.0, marker="o", label="training error")
+    ax.plot(
+        curve_df["train_size"],
+        curve_df["val_MAE"] / 1000.0,
+        marker="o",
+        label="validation error (5-fold CV)",
+    )
+    ax.set_title("Learning curve of the final model (training data only)")
+    ax.set_xlabel("Number of training rows")
+    ax.set_ylabel("MAE (thousand INR)")
+    ax.legend()
+    write_plot(fig, out_path)
 
 
-def check_preprocessing(table, train_features, train_prices, settings):
-    """Step 3: the Pipeline must learn car_age statistics from the training rows only."""
-    print('\n=== 3. Leakage-safe preprocessing ===')
-    pipeline = make_model_pipeline(settings['seed'], min_count=settings['min_category_count'])
-    pipeline.fit(train_features, train_prices)
-    preprocessor = pipeline.named_steps['prep']
-    print('Transformed train shape:', preprocessor.transform(train_features).shape)
-    encoder = preprocessor.named_transformers_['cat'].named_steps['onehot']
-    print('Brand columns:', list(encoder.categories_[0]))
-    print('Infrequent brands (one shared column):', list(encoder.infrequent_categories_[0]))
-    scaler = preprocessor.named_transformers_['num'].named_steps['scale']
+# ---------------------------------------------------------------------------
+# Experiment stages
+# ---------------------------------------------------------------------------
+def log_data_audit(raw_df: pd.DataFrame, ref_year: int, km_cap: float) -> None:
+    print("Rows:", len(raw_df), "| columns:", raw_df.shape[1])
+    audit_df = pd.DataFrame({"dtype": raw_df.dtypes.astype(str), "missing": raw_df.isna().sum()})
+    print(audit_df.to_string())
+    print("Duplicate rows (all 13 columns equal):", raw_df.duplicated().sum())
+
+    power_vals = parse_leading_float(raw_df["max_power"])
+    mileage_vals = parse_leading_float(raw_df["mileage"])
+    print("Impossible values set to missing:")
+    print("  mileage = 0:", (mileage_vals == 0).sum())
+    print("  max_power = 0 or no number:", ((power_vals == 0) | (power_vals.isna() & raw_df["max_power"].notna())).sum())
+    print(
+        "  km_driven under 1,000 on a car 2+ years old:",
+        ((raw_df["km_driven"] < 1000) & (ref_year - raw_df["year"] >= 2)).sum(),
+    )
+    high_km = sorted(raw_df.loc[raw_df["km_driven"] > km_cap, "km_driven"].unique().tolist())
+    print(f"  km_driven above {km_cap:,}:", (raw_df["km_driven"] > km_cap).sum(), high_km)
+    print("  year after the reference year:", (raw_df["year"] > ref_year).sum())
+    print("  selling_price <= 0:", (raw_df[TARGET_COL] <= 0).sum())
+    units = raw_df["mileage"].astype("string").str.split().str[1].value_counts().to_dict()
+    print("Mileage units:", units)
+    print("Removed columns:")
+    for col, reason in EXCLUDED_COLS.items():
+        print(f"  {col}: {reason}")
+
+
+def stage_audit_and_features(cfg: dict[str, Any]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    print("=== 1. Data audit ===")
+    raw_df = pd.read_csv(cfg["data_path"])
+    log_data_audit(raw_df, cfg["reference_year"], cfg["max_km_driven"])
+    cleaned, renamed_dups = deduplicate_listings(raw_df)
+    print("Same listing repeated with only the name text changed:", renamed_dups)
+    print("Rows after removing duplicates:", len(cleaned))
+
+    features = build_feature_table(cleaned, cfg["reference_year"], cfg["max_km_driven"])
+    print("Features:", NUM_COLS + CAT_COLS + ORD_COLS)
+    missing = features.isna().sum()
+    print("Missing values after the fixed rules:", missing[missing > 0].to_dict())
+    return cleaned, features
+
+
+def stage_split(table: pd.DataFrame, cfg: dict[str, Any]):
+    print("\n=== 2. Split ===")
+    X_train, X_test, y_train, y_test = split_dataset(table, cfg)
+    train_check = X_train.assign(price=y_train)
+    test_check = X_test.assign(price=y_test)
+    overlap = len(test_check.merge(train_check, how="inner"))
+    print("Train rows:", len(X_train), "| test rows:", len(X_test))
+    print(
+        "Duplicates inside train:",
+        train_check.duplicated().sum(),
+        "| inside test:",
+        test_check.duplicated().sum(),
+        "| test rows also in train:",
+        overlap,
+    )
+    return X_train, X_test, y_train, y_test
+
+
+def stage_preprocessing_check(table: pd.DataFrame, X_train: pd.DataFrame, y_train: pd.Series, cfg: dict[str, Any]) -> None:
+    print("\n=== 3. Leakage-safe preprocessing ===")
+    pipe = build_estimator(cfg["seed"], min_freq=cfg["min_category_count"])
+    pipe.fit(X_train, y_train)
+    prep = pipe.named_steps["prep"]
+    print("Transformed train shape:", prep.transform(X_train).shape)
+    ohe = prep.named_transformers_["cat"].named_steps["onehot"]
+    print("Brand columns:", list(ohe.categories_[0]))
+    print("Infrequent brands (one shared column):", list(ohe.infrequent_categories_[0]))
+    scaler = prep.named_transformers_["num"].named_steps["scale"]
     print(f"Scaler mean_ [car_age]: {scaler.mean_[0]:.6f}")
-    print(f"X_train mean [car_age]: {train_features['car_age'].mean():.6f}")
+    print(f"X_train mean [car_age]: {X_train['car_age'].mean():.6f}")
     print(f"Full data mean [car_age]: {table['car_age'].mean():.6f}")
 
 
-def compare_candidates(train_features, train_prices, folds, settings):
-    """Step 4: baseline and candidates on the same folds and the same metric."""
-    print('\n=== 4. Candidate models (5-fold CV on the training set, INR) ===')
-    seed = settings['seed']
-    alpha, degree = settings['candidate_alpha'], settings['candidate_degree']
-    min_count = settings['min_category_count']
-    candidates = {
-        'Baseline (median)': DummyRegressor(strategy='median'),
-        'Linear regression': make_model_pipeline(seed, min_count=min_count, estimator=LinearRegression()),
-        f'Ridge (alpha {alpha})': make_model_pipeline(seed, alpha=alpha, min_count=min_count),
-        f'Ridge + poly degree {degree} (alpha {alpha})': make_model_pipeline(seed, degree, alpha, min_count),
+def stage_compare_models(X_train: pd.DataFrame, y_train: pd.Series, cv: KFold, cfg: dict[str, Any]) -> dict[str, Any]:
+    print("\n=== 4. Candidate models (5-fold CV on the training set, INR) ===")
+    seed = cfg["seed"]
+    alpha = cfg["candidate_alpha"]
+    degree = cfg["candidate_degree"]
+    min_freq = cfg["min_category_count"]
+
+    models = {
+        "Baseline (median)": DummyRegressor(strategy="median"),
+        "Linear regression": build_estimator(seed, min_freq=min_freq, regressor=LinearRegression()),
+        f"Ridge (alpha {alpha})": build_estimator(seed, alpha=alpha, min_freq=min_freq),
+        f"Ridge + poly degree {degree} (alpha {alpha})": build_estimator(seed, degree, alpha, min_freq),
     }
-    results = {}
-    for label, model in candidates.items():
-        scores = score_folds(model, train_features, train_prices, folds)
-        results[label] = mean_and_std(scores)
-        print(f"{label:36s} MAE {scores['mae'].mean():9,.0f} +/- {scores['mae'].std():7,.0f} | "
-              f"RMSE {scores['rmse'].mean():9,.0f} +/- {scores['rmse'].std():7,.0f} | "
-              f"train MAE {scores['train_mae'].mean():9,.0f}")
-    best_label = min(results, key=lambda label: results[label]['mae'][0])
-    print('Best candidate by CV MAE:', best_label)
-    return results
+    summary: dict[str, Any] = {}
+    for label, est in models.items():
+        scores = evaluate_cv(est, X_train, y_train, cv)
+        summary[label] = summarize_scores(scores)
+        print(
+            f"{label:36s} MAE {scores['mae'].mean():9,.0f} +/- {scores['mae'].std():7,.0f} | "
+            f"RMSE {scores['rmse'].mean():9,.0f} +/- {scores['rmse'].std():7,.0f} | "
+            f"train MAE {scores['train_mae'].mean():9,.0f}"
+        )
+    winner = min(summary, key=lambda k: summary[k]["mae"][0])
+    print("Best candidate by CV MAE:", winner)
+    return summary
 
 
-def tune_ridge(train_features, train_prices, folds, settings):
-    """Step 5: grid search, then the one-standard-error rule."""
-    print('\n=== 5. Tuning ===')
-    grid = settings['param_grid']
-    fit_count = len(list(product(*grid.values()))) * settings['n_splits']
-    print(f'Grid: {grid}')
-    print(f'Fits: {fit_count} + 1 refit')
-    start_pipeline = make_model_pipeline(settings['seed'], settings['candidate_degree'],
-                                         settings['candidate_alpha'], settings['min_category_count'])
-    search = GridSearchCV(start_pipeline, grid, cv=folds, scoring='neg_mean_absolute_error', n_jobs=-1,
-                          return_train_score=True)
-    search.fit(train_features, train_prices)
+def stage_tune_ridge(X_train: pd.DataFrame, y_train: pd.Series, cv: KFold, cfg: dict[str, Any]):
+    print("\n=== 5. Tuning ===")
+    grid = cfg["param_grid"]
+    combos = math.prod(len(v) for v in grid.values())
+    total_fits = combos * cfg["n_splits"]
+    print(f"Grid: {grid}")
+    print(f"Fits: {total_fits} + 1 refit")
 
-    ranking = pd.DataFrame(search.cv_results_)
-    ranking['MAE'] = (-ranking['mean_test_score']).round()
-    ranking['MAE_std'] = ranking['std_test_score'].round()
-    ranking['train_MAE'] = (-ranking['mean_train_score']).round()
-    print(ranking.sort_values('MAE')[['param_model__alpha', 'param_prep__num__poly__degree', 'MAE', 'MAE_std',
-                                      'train_MAE']].head(5).to_string(index=False))
+    base_pipe = build_estimator(
+        cfg["seed"],
+        degree=cfg["candidate_degree"],
+        alpha=cfg["candidate_alpha"],
+        min_freq=cfg["min_category_count"],
+    )
+    search = GridSearchCV(
+        base_pipe,
+        param_grid=grid,
+        cv=cv,
+        scoring="neg_mean_absolute_error",
+        n_jobs=-1,
+        return_train_score=True,
+    )
+    search.fit(X_train, y_train)
+
+    ranked = pd.DataFrame(search.cv_results_)
+    ranked["MAE"] = (-ranked["mean_test_score"]).round()
+    ranked["MAE_std"] = ranked["std_test_score"].round()
+    ranked["train_MAE"] = (-ranked["mean_train_score"]).round()
+    cols = ["param_model__alpha", "param_prep__num__poly__degree", "MAE", "MAE_std", "train_MAE"]
+    print(ranked.sort_values("MAE")[cols].head(5).to_string(index=False))
 
     best_params = search.best_params_
-    best_std = search.cv_results_['std_test_score'][search.best_index_]
-    print('Best params:', best_params, f'| CV MAE {-search.best_score_:,.0f} +/- {best_std:,.0f}')
-    for name, values in grid.items():
-        on_edge = best_params[name] in (min(values), max(values))
-        print(f"  {name} = {best_params[name]} {'is on the EDGE of' if on_edge else 'is inside'} {values}")
+    best_std = float(search.cv_results_["std_test_score"][search.best_index_])
+    best_mae = float(-search.best_score_)
+    print("Best params:", best_params, f"| CV MAE {best_mae:,.0f} +/- {best_std:,.0f}")
+    for key, vals in grid.items():
+        edge = best_params[key] in (min(vals), max(vals))
+        print(f"  {key} = {best_params[key]} {'is on the EDGE of' if edge else 'is inside'} {vals}")
 
-    # a gain smaller than the fold spread is not evidence, so keep the simplest setting within one spread of the best
-    mae_limit = -search.best_score_ + best_std
-    close_enough = ranking[ranking['MAE'] <= mae_limit].sort_values(
-        ['param_prep__num__poly__degree', 'param_model__alpha'], ascending=[True, False])
-    degree = int(close_enough['param_prep__num__poly__degree'].iloc[0])
-    alpha = float(close_enough['param_model__alpha'].iloc[0])
-    print(f'One-standard-error rule: settings with CV MAE <= {mae_limit:,.0f} -> lowest degree, then the largest alpha')
-    print(f'Chosen: degree {degree}, alpha {alpha} | CV MAE {close_enough["MAE"].iloc[0]:,.0f} '
-          f'+/- {close_enough["MAE_std"].iloc[0]:,.0f}')
-    for name, value in [('model__alpha', alpha), ('prep__num__poly__degree', degree)]:
-        on_edge = value in (min(grid[name]), max(grid[name]))
-        print(f"  chosen {name} = {value} {'is on the EDGE of' if on_edge else 'is inside'} {grid[name]}")
+    # One-standard-error rule: prefer the simplest model within one CV spread of the best.
+    threshold = best_mae + best_std
+    eligible = ranked[ranked["MAE"] <= threshold].sort_values(
+        ["param_prep__num__poly__degree", "param_model__alpha"], ascending=[True, False]
+    )
+    degree = int(eligible["param_prep__num__poly__degree"].iloc[0])
+    alpha = float(eligible["param_model__alpha"].iloc[0])
+    print(f"One-standard-error rule: settings with CV MAE <= {threshold:,.0f} -> lowest degree, then largest alpha")
+    print(
+        f"Chosen: degree {degree}, alpha {alpha} | CV MAE {eligible['MAE'].iloc[0]:,.0f} "
+        f"+/- {eligible['MAE_std'].iloc[0]:,.0f}"
+    )
+    for key, val in [("model__alpha", alpha), ("prep__num__poly__degree", degree)]:
+        edge = val in (min(grid[key]), max(grid[key]))
+        print(f"  chosen {key} = {val} {'is on the EDGE of' if edge else 'is inside'} {grid[key]}")
 
-    summary = {'best_params': best_params, 'best_cv_mae': float(-search.best_score_), 'fits': fit_count,
-               'chosen': {'alpha': alpha, 'degree': degree}}
-    return degree, alpha, summary
-
-
-def run_feature_selection(tuned_model, train_features, train_prices, folds, degree, alpha, settings):
-    """Step 6: feature selection inside the Pipeline, compared with no selection on the same folds."""
-    print('\n=== 6. Feature selection (SelectKBest, f_regression) ===')
-    k_values = settings['select_k']
-    feature_count = tuned_model.named_steps['prep'].transform(train_features).shape[1]
-    print('Features after preprocessing:', feature_count, '| fits:', len(k_values) * settings['n_splits'])
-    pipeline = make_model_pipeline(settings['seed'], degree, alpha, settings['min_category_count'], select_k='all')
-    search = GridSearchCV(pipeline, {'select__k': k_values}, cv=folds, scoring='neg_mean_absolute_error', n_jobs=-1)
-    search.fit(train_features, train_prices)
-    selection = {str(k): [float(-mean), float(std)] for k, mean, std in zip(
-        k_values, search.cv_results_['mean_test_score'], search.cv_results_['std_test_score'])}
-    for k, (mean, std) in selection.items():
-        print(f'  k = {k:>3}: MAE {mean:9,.0f} +/- {std:7,.0f}')
-    print('Best k:', search.best_params_['select__k'])
-    return selection
+    meta = {
+        "best_params": best_params,
+        "best_cv_mae": best_mae,
+        "fits": total_fits,
+        "chosen": {"alpha": alpha, "degree": degree},
+    }
+    return degree, alpha, meta
 
 
-def analyse_tuned_model(tuned_model, train_features, train_prices, folds, run_folder, settings):
-    """Step 7: out-of-fold errors of the tuned model."""
-    print('\n=== 7. Error analysis of the tuned model (out-of-fold, training rows) ===')
-    errors = label_segments(out_of_fold_table(tuned_model, train_features, train_prices, folds),
-                            settings['min_segment_n'])
-    plot_residuals(errors, run_folder / 'residuals_tuned.png',
-                   'Tuned Ridge: out-of-fold residuals vs predicted price (training rows)')
-    numpy_mae = np.mean(np.abs(errors['residual']))
-    print(f'OOF MAE (NumPy): {numpy_mae:,.2f} | '
-          f'(scikit-learn): {mean_absolute_error(train_prices, errors["predicted"]):,.2f}')
-    print('Negative predictions:', (errors['predicted'] < 0).sum())
-    for column in ['price_band', 'age_group']:
-        print(summarise_segment(errors, column))
-    return errors
+def stage_feature_selection(
+    fitted_model: Pipeline,
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    cv: KFold,
+    degree: int,
+    alpha: float,
+    cfg: dict[str, Any],
+) -> dict[str, list[float]]:
+    print("\n=== 6. Feature selection (SelectKBest, f_regression) ===")
+    k_grid = cfg["select_k"]
+    n_feats = fitted_model.named_steps["prep"].transform(X_train).shape[1]
+    print("Features after preprocessing:", n_feats, "| fits:", len(k_grid) * cfg["n_splits"])
+    pipe = build_estimator(cfg["seed"], degree, alpha, cfg["min_category_count"], select_k="all")
+    search = GridSearchCV(pipe, {"select__k": k_grid}, cv=cv, scoring="neg_mean_absolute_error", n_jobs=-1)
+    search.fit(X_train, y_train)
+
+    summary = {
+        str(k): [float(-mean), float(std)]
+        for k, mean, std in zip(k_grid, search.cv_results_["mean_test_score"], search.cv_results_["std_test_score"])
+    }
+    for k, (mean, std) in summary.items():
+        print(f"  k = {k:>3}: MAE {mean:9,.0f} +/- {std:7,.0f}")
+    print("Best k:", search.best_params_["select__k"])
+    return summary
 
 
-def check_log_hypothesis(tuned_model, tuned_errors, train_features, train_prices, folds, degree, alpha, settings):
-    """Step 8: price errors grow with the price, so modelling log(price) should lower the MAE
-    and remove negative predictions."""
-    print('\n=== 8. Hypothesis: model the log of the price ===')
-    log_model = wrap_log_price(make_model_pipeline(settings['seed'], degree, alpha, settings['min_category_count']))
-    before = score_folds(tuned_model, train_features, train_prices, folds)
-    after = score_folds(log_model, train_features, train_prices, folds)
-    for label, scores in [('Tuned model     ', before), ('log(price) model', after)]:
-        print(f"{label} MAE {scores['mae'].mean():9,.0f} +/- {scores['mae'].std():7,.0f} | "
-              f"RMSE {scores['rmse'].mean():9,.0f} +/- {scores['rmse'].std():7,.0f} | "
-              f"folds {np.round(scores['mae']).astype(int)}")
-    gain = before['mae'].mean() - after['mae'].mean()
-    accepted = gain > max(before['mae'].std(), after['mae'].std())
-    print(f"Gain: {gain:,.0f} INR | {'ACCEPTED' if accepted else 'REJECTED'} "
-          f"(the gain must be larger than the fold spread)")
-
-    log_errors = label_segments(out_of_fold_table(log_model, train_features, train_prices, folds),
-                                settings['min_segment_n'])
-    for column in SEGMENT_COLUMNS:
-        side_by_side = summarise_segment(tuned_errors, column)[['n', 'MAE', 'pct_error']].join(
-            summarise_segment(log_errors, column)[['MAE', 'pct_error']].add_suffix('_log'))
-        print(side_by_side)
-
-    final_model = log_model if accepted else tuned_model
-    final_errors = log_errors if accepted else tuned_errors
-    summary = {'before': mean_and_std(before), 'after': mean_and_std(after), 'accepted': bool(accepted)}
-    return final_model, final_errors, summary
+def stage_tuned_diagnostics(
+    model: Pipeline,
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    cv: KFold,
+    run_dir: Path,
+    cfg: dict[str, Any],
+) -> pd.DataFrame:
+    print("\n=== 7. Error analysis of the tuned model (out-of-fold, training rows) ===")
+    oof = attach_segments(compute_oof_errors(model, X_train, y_train, cv), cfg["min_segment_n"])
+    render_residual_chart(
+        oof,
+        run_dir / "residuals_tuned.png",
+        "Tuned Ridge: out-of-fold residuals vs predicted price (training rows)",
+    )
+    np_mae = float(np.mean(np.abs(oof["residual"])))
+    sk_mae = float(mean_absolute_error(y_train, oof["predicted"]))
+    print(f"OOF MAE (NumPy): {np_mae:,.2f} | (scikit-learn): {sk_mae:,.2f}")
+    print("Negative predictions:", int((oof["predicted"] < 0).sum()))
+    for col in ["price_band", "age_group"]:
+        print(segment_summary(oof, col))
+    return oof
 
 
-def analyse_final_model(errors, train_prices, listings, run_folder):
-    """Step 9: error analysis of the final model."""
-    print('\n=== 9. Error analysis of the final model (out-of-fold, training rows) ===')
-    plot_residuals(errors, run_folder / 'residuals_final.png',
-                   'Final model: out-of-fold residuals vs predicted price (training rows)')
-    numpy_mae = np.mean(np.abs(errors['residual']))
-    sklearn_mae = mean_absolute_error(train_prices, errors['predicted'])
-    print(f'OOF MAE (NumPy): {numpy_mae:,.2f} | (scikit-learn): {sklearn_mae:,.2f} | '
-          f'match: {np.isclose(numpy_mae, sklearn_mae)}')
-    print(f"OOF RMSE: {np.sqrt(np.mean(errors['residual'] ** 2)):,.0f} | MAPE: {errors['pct_error'].mean():.1f}%")
-    print('Negative predictions:', (errors['predicted'] < 0).sum())
-    for column in SEGMENT_COLUMNS:
-        print(summarise_segment(errors, column))
-    print('10 largest absolute errors:')
-    # the full name is joined only to read the errors, it is not a feature
-    worst = errors.sort_values('abs_error', ascending=False).head(10).join(listings['name'])
-    print(worst[['name', 'car_age', 'km_driven', 'fuel', 'transmission', 'owner', 'max_power_bhp', 'actual',
-                 'predicted', 'residual', 'abs_error', 'pct_error']].round(1).to_string())
-    errors.to_csv(run_folder / 'oof_errors.csv', index_label='row', float_format='%.1f')
-    print('Saved', run_folder / 'oof_errors.csv', '| rows:', len(errors))
-    return {'MAE': float(numpy_mae), 'MAPE': float(errors['pct_error'].mean())}
+def stage_log_hypothesis(
+    tuned_model: Pipeline,
+    tuned_oof: pd.DataFrame,
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    cv: KFold,
+    degree: int,
+    alpha: float,
+    cfg: dict[str, Any],
+):
+    print("\n=== 8. Hypothesis: model the log of the price ===")
+    log_model = as_log_target(build_estimator(cfg["seed"], degree, alpha, cfg["min_category_count"]))
+    before = evaluate_cv(tuned_model, X_train, y_train, cv)
+    after = evaluate_cv(log_model, X_train, y_train, cv)
+
+    for label, scores in [("Tuned model     ", before), ("log(price) model", after)]:
+        print(
+            f"{label} MAE {scores['mae'].mean():9,.0f} +/- {scores['mae'].std():7,.0f} | "
+            f"RMSE {scores['rmse'].mean():9,.0f} +/- {scores['rmse'].std():7,.0f} | "
+            f"folds {np.round(scores['mae']).astype(int)}"
+        )
+
+    gain = float(before["mae"].mean() - after["mae"].mean())
+    accepted = bool(gain > max(before["mae"].std(), after["mae"].std()))
+    print(
+        f"Gain: {gain:,.0f} INR | {'ACCEPTED' if accepted else 'REJECTED'} "
+        "(the gain must be larger than the fold spread)"
+    )
+
+    log_oof = attach_segments(compute_oof_errors(log_model, X_train, y_train, cv), cfg["min_segment_n"])
+    for col in SEGMENTS:
+        merged = segment_summary(tuned_oof, col)[["n", "MAE", "pct_error"]].join(
+            segment_summary(log_oof, col)[["MAE", "pct_error"]].add_suffix("_log")
+        )
+        print(merged)
+
+    selected_model = log_model if accepted else tuned_model
+    selected_oof = log_oof if accepted else tuned_oof
+    hypothesis_meta = {
+        "before": summarize_scores(before),
+        "after": summarize_scores(after),
+        "accepted": accepted,
+    }
+    return selected_model, selected_oof, hypothesis_meta
 
 
-def draw_learning_curve(model, train_features, train_prices, folds, run_folder, settings):
-    """Step 10: learning curve of the final model family, training data only."""
-    print('\n=== 10. Learning curve (final model family) ===')
-    sizes, train_scores, valid_scores = learning_curve(
-        model, train_features, train_prices, cv=folds, n_jobs=-1,
-        train_sizes=settings['learning_curve_sizes'], scoring='neg_mean_absolute_error')
-    curve = pd.DataFrame({'train_size': sizes, 'train_MAE': -train_scores.mean(axis=1),
-                          'val_MAE': -valid_scores.mean(axis=1),
-                          'val_std': valid_scores.std(axis=1)}).round(0).astype(int)
+def stage_final_diagnostics(oof: pd.DataFrame, y_train: pd.Series, raw_df: pd.DataFrame, run_dir: Path) -> dict[str, float]:
+    print("\n=== 9. Error analysis of the final model (out-of-fold, training rows) ===")
+    render_residual_chart(
+        oof,
+        run_dir / "residuals_final.png",
+        "Final model: out-of-fold residuals vs predicted price (training rows)",
+    )
+    np_mae = float(np.mean(np.abs(oof["residual"])))
+    sk_mae = float(mean_absolute_error(y_train, oof["predicted"]))
+    print(f"OOF MAE (NumPy): {np_mae:,.2f} | (scikit-learn): {sk_mae:,.2f} | match: {np.isclose(np_mae, sk_mae)}")
+    rmse = float(np.sqrt(np.mean(oof["residual"] ** 2)))
+    mape = float(oof["pct_error"].mean())
+    print(f"OOF RMSE: {rmse:,.0f} | MAPE: {mape:.1f}%")
+    print("Negative predictions:", int((oof["predicted"] < 0).sum()))
+    for col in SEGMENTS:
+        print(segment_summary(oof, col))
+
+    print("10 largest absolute errors:")
+    worst = oof.sort_values("abs_error", ascending=False).head(10).join(raw_df["name"])
+    show_cols = [
+        "name",
+        "car_age",
+        "km_driven",
+        "fuel",
+        "transmission",
+        "owner",
+        "max_power_bhp",
+        "actual",
+        "predicted",
+        "residual",
+        "abs_error",
+        "pct_error",
+    ]
+    print(worst[show_cols].round(1).to_string())
+
+    oof_path = run_dir / "oof_errors.csv"
+    oof.to_csv(oof_path, index_label="row", float_format="%.1f")
+    print("Saved", oof_path, "| rows:", len(oof))
+    return {"MAE": np_mae, "MAPE": mape}
+
+
+def stage_learning_curve(model: Any, X_train: pd.DataFrame, y_train: pd.Series, cv: KFold, run_dir: Path, cfg: dict[str, Any]) -> None:
+    print("\n=== 10. Learning curve (final model family) ===")
+    sizes, train_sc, val_sc = learning_curve(
+        model,
+        X_train,
+        y_train,
+        cv=cv,
+        n_jobs=-1,
+        train_sizes=cfg["learning_curve_sizes"],
+        scoring="neg_mean_absolute_error",
+    )
+    curve = pd.DataFrame(
+        {
+            "train_size": sizes,
+            "train_MAE": -train_sc.mean(axis=1),
+            "val_MAE": -val_sc.mean(axis=1),
+            "val_std": val_sc.std(axis=1),
+        }
+    ).round(0).astype(int)
     print(curve.to_string(index=False))
-    plot_learning_curve(curve, run_folder / 'learning_curve.png')
+    render_learning_curve(curve, run_dir / "learning_curve.png")
 
 
-def run_final_test(final_model, train_features, train_prices, test_features, test_prices):
-    """Step 11: the test set is used once, for the chosen model and the baseline."""
-    print('\n=== 11. Final test (used once) ===')
-    baseline = DummyRegressor(strategy='median').fit(train_features, train_prices)
-    final_model.fit(train_features, train_prices)
-    report = {}
-    for label, model in [('Baseline (median)', baseline), ('Final model', final_model)]:
-        estimates = model.predict(test_features)
-        residuals = test_prices - estimates
-        mae = mean_absolute_error(test_prices, estimates)
-        rmse = np.sqrt(mean_squared_error(test_prices, estimates))
-        assert np.isclose(mae, np.mean(np.abs(residuals)))
-        assert np.isclose(rmse, np.sqrt(np.mean(residuals ** 2)))
-        report[label] = {'MAE': float(mae), 'RMSE': float(rmse),
-                         'MAPE': float(np.mean(np.abs(residuals) / test_prices) * 100),
-                         'R2': float(r2_score(test_prices, estimates))}
-    print(pd.DataFrame(report).T.round({'MAE': 0, 'RMSE': 0, 'MAPE': 1, 'R2': 4}).to_string())
-    # 'estimates' now holds the final model's predictions (last loop pass)
-    print('Negative predictions on the test set (final model):', (estimates < 0).sum())
-    improvement = 100 * (1 - report['Final model']['MAE'] / report['Baseline (median)']['MAE'])
-    print(f"Test MAE is {improvement:.1f}% lower than the baseline")
+def stage_heldout_test(
+    final_model: Any,
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    X_test: pd.DataFrame,
+    y_test: pd.Series,
+) -> dict[str, dict[str, float]]:
+    print("\n=== 11. Final test (used once) ===")
+    baseline = DummyRegressor(strategy="median").fit(X_train, y_train)
+    final_model.fit(X_train, y_train)
+
+    report: dict[str, dict[str, float]] = {}
+    preds = np.array([])
+    for label, est in [("Baseline (median)", baseline), ("Final model", final_model)]:
+        preds = est.predict(X_test)
+        resid = y_test - preds
+        mae = float(mean_absolute_error(y_test, preds))
+        rmse = float(np.sqrt(mean_squared_error(y_test, preds)))
+        assert np.isclose(mae, float(np.mean(np.abs(resid))))
+        assert np.isclose(rmse, float(np.sqrt(np.mean(resid ** 2))))
+        report[label] = {
+            "MAE": mae,
+            "RMSE": rmse,
+            "MAPE": float(np.mean(np.abs(resid) / y_test) * 100.0),
+            "R2": float(r2_score(y_test, preds)),
+        }
+
+    print(pd.DataFrame(report).T.round({"MAE": 0, "RMSE": 0, "MAPE": 1, "R2": 4}).to_string())
+    print("Negative predictions on the test set (final model):", int((preds < 0).sum()))
+    pct_drop = 100.0 * (1.0 - report["Final model"]["MAE"] / report["Baseline (median)"]["MAE"])
+    print(f"Test MAE is {pct_drop:.1f}% lower than the baseline")
     return report
 
 
-def save_run(final_model, metrics, train_features, run_folder):
-    """Step 12: save the run, reload it, and predict a hand-made record with a gap and an unseen brand."""
-    print('\n=== 12. Saved run ===')
-    joblib.dump(final_model, run_folder / 'model.joblib')
-    with open(run_folder / 'metrics.json', 'w', encoding='utf-8') as metrics_file:
-        json.dump(metrics, metrics_file, indent=2)
-    restored_model = joblib.load(run_folder / 'model.joblib')
-    print('Saved model and metrics to', run_folder.as_posix())
-    print('Reloaded model gives identical predictions:',
-          np.array_equal(restored_model.predict(train_features), final_model.predict(train_features)))
-    sample_car = pd.DataFrame([{'car_age': 6, 'km_driven': 70000.0, 'mileage': 18.5, 'engine_cc': np.nan,
-                                'max_power_bhp': 85.0, 'seats': 5.0, 'brand': 'Tesla', 'fuel': 'Petrol',
-                                'seller_type': 'Individual', 'transmission': 'Manual', 'owner': 'First Owner'}])
-    print(f'Hand-made record (engine_cc missing, brand Tesla never seen): '
-          f'{final_model.predict(sample_car)[0]:,.0f} INR')
+def stage_persist_and_verify(final_model: Any, metrics: dict[str, Any], X_train: pd.DataFrame, run_dir: Path) -> None:
+    print("\n=== 12. Saved run ===")
+    model_path = run_dir / "model.joblib"
+    metrics_path = run_dir / "metrics.json"
+    joblib.dump(final_model, model_path)
+    metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+
+    loaded = joblib.load(model_path)
+    print("Saved model and metrics to", run_dir.as_posix())
+    print("Reloaded model gives identical predictions:", bool(np.array_equal(loaded.predict(X_train), final_model.predict(X_train))))
+
+    probe = pd.DataFrame(
+        [
+            {
+                "car_age": 6,
+                "km_driven": 70000.0,
+                "mileage": 18.5,
+                "engine_cc": np.nan,
+                "max_power_bhp": 85.0,
+                "seats": 5.0,
+                "brand": "Tesla",
+                "fuel": "Petrol",
+                "seller_type": "Individual",
+                "transmission": "Manual",
+                "owner": "First Owner",
+            }
+        ]
+    )
+    print(f"Hand-made record (engine_cc missing, brand Tesla never seen): {final_model.predict(probe)[0]:,.0f} INR")
 
 
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
-def run_experiment():
-    settings = read_settings()
-    seed = settings['seed']
-    np.random.seed(seed)
-    run_folder = Path('runs') / settings['run_name']
-    run_folder.mkdir(parents=True, exist_ok=True)
+def execute_pipeline(config_path: str | Path = "config.json") -> None:
+    cfg = load_config(config_path)
+    seed = int(cfg["seed"])
+    rng = np.random.default_rng(seed)
+    _ = rng  # explicit seed initialization for reproducibility auditing
 
-    listings, table = prepare_data(settings)
-    train_features, test_features, train_prices, test_prices = split_and_report(table, settings)
-    check_preprocessing(table, train_features, train_prices, settings)
+    run_dir = Path("runs") / cfg["run_name"]
+    run_dir.mkdir(parents=True, exist_ok=True)
 
-    folds = KFold(n_splits=settings['n_splits'], shuffle=True, random_state=seed)
-    candidate_results = compare_candidates(train_features, train_prices, folds, settings)
-    degree, alpha, tuning_summary = tune_ridge(train_features, train_prices, folds, settings)
-    tuned_model = make_model_pipeline(seed, degree, alpha, settings['min_category_count'])
-    tuned_model.fit(train_features, train_prices)
-    selection = run_feature_selection(tuned_model, train_features, train_prices, folds, degree, alpha, settings)
+    raw_df, table = stage_audit_and_features(cfg)
+    X_train, X_test, y_train, y_test = stage_split(table, cfg)
+    stage_preprocessing_check(table, X_train, y_train, cfg)
 
-    tuned_errors = analyse_tuned_model(tuned_model, train_features, train_prices, folds, run_folder, settings)
-    final_model, final_errors, hypothesis_summary = check_log_hypothesis(
-        tuned_model, tuned_errors, train_features, train_prices, folds, degree, alpha, settings)
-    oof_summary = analyse_final_model(final_errors, train_prices, listings, run_folder)
-    draw_learning_curve(final_model, train_features, train_prices, folds, run_folder, settings)
-    test_report = run_final_test(final_model, train_features, train_prices, test_features, test_prices)
+    cv = KFold(n_splits=cfg["n_splits"], shuffle=True, random_state=seed)
+    candidate_summary = stage_compare_models(X_train, y_train, cv, cfg)
+    degree, alpha, tuning_meta = stage_tune_ridge(X_train, y_train, cv, cfg)
+
+    tuned_model = build_estimator(seed, degree, alpha, cfg["min_category_count"])
+    tuned_model.fit(X_train, y_train)
+    selection_summary = stage_feature_selection(tuned_model, X_train, y_train, cv, degree, alpha, cfg)
+
+    tuned_oof = stage_tuned_diagnostics(tuned_model, X_train, y_train, cv, run_dir, cfg)
+    final_model, final_oof, hypothesis_meta = stage_log_hypothesis(
+        tuned_model, tuned_oof, X_train, y_train, cv, degree, alpha, cfg
+    )
+    oof_summary = stage_final_diagnostics(final_oof, y_train, raw_df, run_dir)
+    stage_learning_curve(final_model, X_train, y_train, cv, run_dir, cfg)
+    test_summary = stage_heldout_test(final_model, X_train, y_train, X_test, y_test)
 
     metrics = {
-        'run_name': settings['run_name'],
-        'seed': seed,
-        'config': settings,
-        'versions': {'scikit-learn': sklearn.__version__, 'numpy': np.__version__, 'pandas': pd.__version__},
-        'cv_candidates': candidate_results,
-        'tuning': tuning_summary,
-        'feature_selection': selection,
-        'hypothesis_log_price': hypothesis_summary,
-        'final_model': {'log_target': hypothesis_summary['accepted'], 'alpha': alpha, 'degree': degree},
-        'oof_final': oof_summary,
-        'test': test_report,
+        "run_name": cfg["run_name"],
+        "seed": seed,
+        "config": cfg,
+        "versions": {
+            "scikit-learn": sklearn.__version__,
+            "numpy": np.__version__,
+            "pandas": pd.__version__,
+        },
+        "cv_candidates": candidate_summary,
+        "tuning": tuning_meta,
+        "feature_selection": selection_summary,
+        "hypothesis_log_price": hypothesis_meta,
+        "final_model": {"log_target": hypothesis_meta["accepted"], "alpha": alpha, "degree": degree},
+        "oof_final": oof_summary,
+        "test": test_summary,
     }
-    save_run(final_model, metrics, train_features, run_folder)
+    stage_persist_and_verify(final_model, metrics, X_train, run_dir)
 
 
-if __name__ == '__main__':
-    run_experiment()
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run the DriveValue price estimator pipeline.")
+    parser.add_argument("--config", default="config.json", help="Path to JSON configuration file.")
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    execute_pipeline(args.config)
